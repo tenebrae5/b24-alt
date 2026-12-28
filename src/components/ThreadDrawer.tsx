@@ -50,6 +50,7 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
   const [subBusy, setSubBusy] = useState(false);
   const [width, setWidth] = useState<number>(readSavedWidth);
   const [resizing, setResizing] = useState(false);
+  const drawerRef = useRef<HTMLElement | null>(null);
   const startXRef = useRef(0);
   const startWidthRef = useRef(width);
 
@@ -62,7 +63,8 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
 
     const onMouseMove = (e: MouseEvent) => {
       const delta = startXRef.current - e.clientX;
-      const maxWidth = Math.max(MIN_WIDTH + 100, Math.floor(window.innerWidth * 0.7));
+      const parentW = drawerRef.current?.parentElement?.clientWidth || window.innerWidth;
+      const maxWidth = Math.max(MIN_WIDTH + 80, parentW - 40);
       const next = Math.min(maxWidth, Math.max(MIN_WIDTH, startWidthRef.current + delta));
       setWidth(next);
     };
@@ -114,7 +116,7 @@ export const ThreadDrawer: React.FC<ThreadDrawerProps> = ({
   };
 
   return (
-    <aside className="thread-drawer" style={{ width }}>
+    <aside ref={drawerRef} className="thread-drawer" style={{ width }}>
       <div
         className={`drawer-resizer${resizing ? ' active' : ''}`}
         onMouseDown={startResize}

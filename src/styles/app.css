@@ -1884,18 +1884,37 @@ ul.md-list li.level-5 {
   cursor: not-allowed;
 }
 
-/* ===== Thread Drawer ===== */
+/* ===== Thread Drawer (overlays on top of chat without resizing it) ===== */
 .thread-drawer {
-  position: relative;
-  flex-shrink: 0;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 60;
   min-width: 320px;
-  max-width: 70vw;
-  border-left: 1px solid var(--border);
+  max-width: calc(100% - 40px);
+  border-left: 1px solid var(--border-strong);
   background: var(--bg-canvas);
   display: flex;
   flex-direction: column;
   height: 100%;
-  box-shadow: var(--shadow-lg);
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.42);
+  animation: threadDrawerIn 0.16s ease-out;
+}
+
+[data-theme='light'] .thread-drawer {
+  box-shadow: -12px 0 32px rgba(15, 23, 42, 0.16);
+}
+
+@keyframes threadDrawerIn {
+  from {
+    opacity: 0.4;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
 }
 
 .drawer-resizer {
@@ -2227,9 +2246,13 @@ ul.md-list li.level-5 {
 }
 
 /* ===== Glassmorphism Mode ===== */
-[data-glass='on'] .task-workspace,
-[data-glass='on'] .thread-drawer {
+[data-glass='on'] .task-workspace {
   position: relative;
+  background: var(--bg-canvas);
+}
+
+[data-glass='on'] .thread-drawer {
+  position: absolute;
   background: var(--bg-canvas);
 }
 

@@ -313,8 +313,8 @@ export async function checkGithubUpdate(): Promise<AppUpdateInfo> {
   }
   return {
     available: false,
-    currentVersion: '0.2.2',
-    latestVersion: '0.2.2',
+    currentVersion: '0.2.3',
+    latestVersion: '0.2.3',
     releaseUrl: 'https://github.com/tenebrae5/b24-alt/releases',
     releaseNotes: '',
     installerUrl: null,
@@ -1660,12 +1660,40 @@ export async function clearMediaCache(): Promise<void> {
   }
 }
 
+let activeWallpaperBlobUrl: string | null = null;
+
+function setWallpaperBlobFromBytes(bytes: Uint8Array, mime: string): string {
+  if (activeWallpaperBlobUrl) {
+    URL.revokeObjectURL(activeWallpaperBlobUrl);
+    activeWallpaperBlobUrl = null;
+  }
+  const blob = new Blob([new Uint8Array(bytes)], { type: mime || 'image/webp' });
+  activeWallpaperBlobUrl = URL.createObjectURL(blob);
+  return activeWallpaperBlobUrl;
+}
+
+function dataUrlToWallpaperBlobUrl(dataUrl: string): string {
+  if (!dataUrl.startsWith('data:')) return dataUrl;
+  const commaIdx = dataUrl.indexOf(',');
+  if (commaIdx < 0) return dataUrl;
+  const header = dataUrl.slice(5, commaIdx);
+  const mime = header.split(';')[0] || 'image/jpeg';
+  const b64 = dataUrl.slice(commaIdx + 1);
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return setWallpaperBlobFromBytes(bytes, mime);
+}
+
 export async function saveCustomWallpaper(bytes: Uint8Array, mime: string): Promise<string> {
   if (isTauriEnv()) {
-    return invoke<string>('save_custom_wallpaper', {
+    await invoke<string>('save_custom_wallpaper', {
       bytes: Array.from(bytes),
       mime,
     });
+    return setWallpaperBlobFromBytes(bytes, mime);
   }
   const blob = new Blob([new Uint8Array(bytes)], { type: mime || 'image/jpeg' });
   const dataUrl = await new Promise<string>((resolve, reject) => {
@@ -1675,21 +1703,27 @@ export async function saveCustomWallpaper(bytes: Uint8Array, mime: string): Prom
     reader.readAsDataURL(blob);
   });
   localStorage.setItem('b24alt_custom_wallpaper', dataUrl);
-  return dataUrl;
+  return setWallpaperBlobFromBytes(bytes, mime);
 }
 
 export async function loadCustomWallpaper(): Promise<string | null> {
   if (isTauriEnv()) {
     try {
-      return await invoke<string | null>('load_custom_wallpaper');
+      const dataUrl = await invoke<string | null>('load_custom_wallpaper');
+      return dataUrl ? dataUrlToWallpaperBlobUrl(dataUrl) : null;
     } catch {
       return null;
     }
   }
-  return localStorage.getItem('b24alt_custom_wallpaper');
+  const saved = localStorage.getItem('b24alt_custom_wallpaper');
+  return saved ? dataUrlToWallpaperBlobUrl(saved) : null;
 }
 
 export async function clearCustomWallpaper(): Promise<void> {
+  if (activeWallpaperBlobUrl) {
+    URL.revokeObjectURL(activeWallpaperBlobUrl);
+    activeWallpaperBlobUrl = null;
+  }
   if (isTauriEnv()) {
     try {
       await invoke<void>('clear_custom_wallpaper');

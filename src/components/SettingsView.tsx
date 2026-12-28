@@ -107,6 +107,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const optimizeWallpaperFile = async (
+    file: File
+  ): Promise<{ bytes: Uint8Array; mime: string; width: number; height: number }> => {
+    // Keep reasonably sized GIFs intact so animations are preserved
+    if (file.type === 'image/gif' && file.size <= 8 * 1024 * 1024) {
+      const buf = await file.arrayBuffer();
+      return { bytes: new Uint8Array(buf), mime: 'image/gif', width: 0, height: 0 };
+    }
+
+    const objUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Не удалось декодировать изображение.'));
+        el.src = objUrl;
+      });
+
+      const maxSide = 2560;
+      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('Canvas недоступен.');
+      ctx.drawImage(img, 0, 0, w, h);
+
+      const encode = (mime: string, quality: number) =>
+        new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, mime, quality));
+
+      let blob = await encode('image/webp', 0.86);
+      let outMime = 'image/webp';
+      if (!blob || blob.type !== 'image/webp') {
+        blob = await encode('image/jpeg', 0.88);
+        outMime = 'image/jpeg';
+      }
+      if (!blob) throw new Error('Не удалось сжать изображение.');
+
+      // If still large (> 2.5 MB), apply a slightly stronger compression pass
+      if (blob.size > 2.5 * 1024 * 1024) {
+        const smaller = await encode(outMime, 0.76);
+        if (smaller && smaller.size < blob.size) blob = smaller;
+      }
+
+      const buf = await blob.arrayBuffer();
+      return { bytes: new Uint8Array(buf), mime: outMime, width: w, height: h };
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  };
+
   const handlePickCustomFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -117,19 +171,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setErrorMsg('Выберите файл изображения (PNG, JPG, WebP или GIF).');
       return;
     }
-    if (file.size > 20 * 1024 * 1024) {
-      setErrorMsg('Файл слишком большой (максимум 20 МБ).');
+    if (file.size > 50 * 1024 * 1024) {
+      setErrorMsg('Файл слишком большой (максимум 50 МБ).');
       return;
     }
 
     setUploadingBg(true);
     try {
-      const buf = await file.arrayBuffer();
-      const dataUrl = await saveCustomWallpaper(new Uint8Array(buf), file.type);
-      onCustomWallpaperChange(dataUrl);
+      const optimized = await optimizeWallpaperFile(file);
+      const blobUrl = await saveCustomWallpaper(optimized.bytes, optimized.mime);
+      onCustomWallpaperChange(blobUrl);
       await update({ chatBackground: 'custom' });
-      setStatusMsg('Собственный фон установлен и сохранён.');
-      setTimeout(() => setStatusMsg(''), 3000);
+      const dimText =
+        optimized.width > 0 ? `${optimized.width}×${optimized.height}, ` : '';
+      setStatusMsg(
+        `Собственный фон установлен (${dimText}${formatFileSize(optimized.bytes.byteLength)}).`
+      );
+      setTimeout(() => setStatusMsg(''), 3500);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -505,7 +563,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <h3>Обновления</h3>
         <div className="setting-row">
           <div>
-            <strong>B24 Alt v{updateInfo?.currentVersion || '0.2.2'}</strong>
+            <strong>B24 Alt v{updateInfo?.currentVersion || '0.2.3'}</strong>
             <div className="setting-desc">
               {updateInfo?.available
                 ? `Доступна новая версия v${updateInfo.latestVersion}!`
