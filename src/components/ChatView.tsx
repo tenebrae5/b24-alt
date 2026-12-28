@@ -352,9 +352,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const isProgrammaticScrollRef = useRef(false);
   const lastReadIdRef = useRef<number>(0);
   const lastMessageIdRef = useRef<number>(0);
+  const fetchSeqRef = useRef(0);
+  const chatIdRef = useRef(chatIdNum);
+  const messagesRef = useRef<ChatMessage[]>(messages);
   const onMarkedReadRef = useRef(onMarkedRead);
   const onMessageSentRef = useRef(onMessageSent);
 
+  chatIdRef.current = chatIdNum;
+  messagesRef.current = messages;
   onMarkedReadRef.current = onMarkedRead;
   onMessageSentRef.current = onMessageSent;
 
@@ -394,9 +399,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const fetchLatest = useCallback(
     async (silent = false) => {
       if (!dialogId) return;
+      const reqSeq = ++fetchSeqRef.current;
       if (!silent) setError('');
       try {
-        const knownChatId = extractNumericChatId(dialogId);
+        const knownChatId = extractNumericChatId(dialogId) || chatIdRef.current;
 
         // Fetch v1 messages and v2 metadata (reactions, replies, comment threads, read ticks)
         // in parallel when chatId is already known, and commit ALL state together in one frame!
@@ -412,10 +418,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
           v2 = v2Res;
         } else {
           data = await getDialogMessages(dialogId, { limit: 40 });
+          if (reqSeq !== fetchSeqRef.current) return;
           if (data.chatId > 0) {
             v2 = await getChatReactionsV2(data.chatId, { limit: 40 });
           }
         }
+
+        // Discard stale response if a newer fetchLatest started while we were awaiting
+        if (reqSeq !== fetchSeqRef.current) return;
 
         // Resolve fallback comment threads only if v2 didn't return any
         let resolvedCommentInfo: Record<number, CommentThreadInfo> = v2?.commentInfo || {};
@@ -427,20 +437,55 @@ export const ChatView: React.FC<ChatViewProps> = ({
           const ids = data.messages.map((m) => m.id).filter((id) => id > 0);
           if (ids.length > 0) {
             resolvedCommentInfo = await getCommentInfoForMessages(ids);
+            if (reqSeq !== fetchSeqRef.current) return;
           }
         }
 
         const mergedUsers = { ...data.users, ...(v2?.users || {}) };
         const nextHasMore = data.messages.length >= 40;
 
-        // Update L1 synchronous RAM cache immediately
+        // Non-destructive merge: keep older loaded history AND never let a lagging response drop newer messages
+        const mergeMessageList = (prev: ChatMessage[]): ChatMessage[] => {
+          const pending = prev.filter((m) => m.pending && m.id < 0);
+          if (data.messages.length === 0) {
+            return prev.length > 0 ? prev : [];
+          }
+          const byId = new Map<number, ChatMessage>();
+          for (const m of prev) {
+            if (m.id > 0) byId.set(m.id, m);
+          }
+          for (const m of data.messages) {
+            if (m.id > 0) byId.set(m.id, m);
+          }
+          const mergedReal = [...byId.values()].sort((a, b) => a.id - b.id);
+          return [...mergedReal, ...pending];
+        };
+
         const prevSnap = getChatSnapshotSync(dialogId);
+        const mergedMessagesForSnap = mergeMessageList(prevSnap?.messages || []).filter(
+          (m) => m.id > 0
+        );
+        const latestWindowForCache = mergedMessagesForSnap.slice(-40);
+
+        const nextReactionsMerged: Record<number, MessageReactions> = {
+          ...(prevSnap?.reactions || {}),
+        };
+        if (v2) {
+          for (const mid of v2.messageIds) {
+            if (v2.reactions[mid]) nextReactionsMerged[mid] = v2.reactions[mid];
+            else delete nextReactionsMerged[mid];
+          }
+          for (const [k, rx] of Object.entries(v2.reactions)) {
+            nextReactionsMerged[Number(k)] = rx;
+          }
+        }
+
         const snap: ChatSnapshot = {
           chatId: data.chatId || prevSnap?.chatId || knownChatId,
-          messages: data.messages,
+          messages: latestWindowForCache,
           users: { ...(prevSnap?.users || {}), ...mergedUsers },
           files: { ...(prevSnap?.files || {}), ...data.files },
-          reactions: { ...(prevSnap?.reactions || {}), ...(v2?.reactions || {}) },
+          reactions: nextReactionsMerged,
           commentInfo: { ...(prevSnap?.commentInfo || {}), ...resolvedCommentInfo },
           additionalMessages: {
             ...(prevSnap?.additionalMessages || {}),
@@ -464,10 +509,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         setChatSnapshotSync(dialogId, snap);
 
         // Single atomic React 19 state batch — zero secondary layout shift!
-        setMessages((prev) => {
-          const pending = prev.filter((m) => m.pending);
-          return [...data.messages, ...pending];
-        });
+        setMessages((prev) => mergeMessageList(prev));
         setUsers((prev) => ({ ...prev, ...mergedUsers }));
         setFiles((prev) => ({ ...prev, ...data.files }));
         setHasMoreOlder(nextHasMore);
@@ -475,8 +517,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
         if (snap.chatId > 0) setChatIdNum(snap.chatId);
 
         if (v2) {
-          if (Object.keys(v2.reactions).length > 0) {
-            setReactionsMap((prev) => ({ ...prev, ...v2!.reactions }));
+          if (v2.messageIds.length > 0 || Object.keys(v2.reactions).length > 0) {
+            setReactionsMap((prev) => {
+              const next: Record<number, MessageReactions> = { ...prev };
+              for (const mid of v2!.messageIds) {
+                if (v2!.reactions[mid]) next[mid] = v2!.reactions[mid];
+                else delete next[mid];
+              }
+              for (const [k, rx] of Object.entries(v2!.reactions)) {
+                next[Number(k)] = rx;
+              }
+              return next;
+            });
           }
           if (Object.keys(v2.additionalMessages).length > 0) {
             setAdditionalMessages((prev) => ({ ...prev, ...v2!.additionalMessages }));
@@ -668,16 +720,44 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   }, [refreshSignal]);
 
-  // Live background sync for reactions (add & remove), read ticks (✓ -> ✓✓), and comment counts
+  // Live background sync for NEW messages, reactions (add & remove), read ticks (✓ -> ✓✓), and comment counts
   useEffect(() => {
-    if (!chatIdNum || chatIdNum <= 0) return;
     let cancelled = false;
+    let tickInFlight = false;
 
-    const timer = window.setInterval(() => {
-      if (cancelled || document.visibilityState !== 'visible') return;
-      void getChatReactionsV2(chatIdNum, { limit: 40 })
+    const runLiveTick = () => {
+      if (cancelled || tickInFlight || document.visibilityState !== 'visible') return;
+      const cid = chatIdRef.current || extractNumericChatId(dialogId);
+      if (!cid || cid <= 0) {
+        // Personal dialog whose chat_id hasn't resolved yet: self-heal via full fetchLatest
+        void fetchLatestRef.current(true);
+        return;
+      }
+
+      tickInFlight = true;
+      void getChatReactionsV2(cid, { limit: 40 })
         .then((v2) => {
           if (cancelled) return;
+
+          // Self-healing check: if server has any message ID not present in our displayed messages,
+          // trigger fetchLatest immediately even if im.recent.list didn't report a change!
+          if (v2.messageIds.length > 0) {
+            const currentIds = new Set<number>();
+            let currentMaxId = 0;
+            for (const m of messagesRef.current) {
+              if (m.id > 0) {
+                currentIds.add(m.id);
+                if (m.id > currentMaxId) currentMaxId = m.id;
+              }
+            }
+            const hasNewOrMissing = v2.messageIds.some(
+              (id) => id > currentMaxId || (currentIds.size > 0 && !currentIds.has(id) && id > currentMaxId - 200)
+            );
+            if (hasNewOrMissing) {
+              void fetchLatestRef.current(true);
+              return;
+            }
+          }
 
           if (Object.keys(v2.users).length > 0) {
             setUsers((prev) => {
@@ -753,12 +833,26 @@ export const ChatView: React.FC<ChatViewProps> = ({
         })
         .catch(() => {
           // non-fatal background tick
+        })
+        .finally(() => {
+          tickInFlight = false;
         });
-    }, 4000);
+    };
+
+    const timer = window.setInterval(runLiveTick, 4000);
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        void fetchLatestRef.current(true);
+      }
+    };
+    window.addEventListener('focus', onResume);
+    document.addEventListener('visibilitychange', onResume);
 
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      window.removeEventListener('focus', onResume);
+      document.removeEventListener('visibilitychange', onResume);
     };
   }, [chatIdNum, dialogId, supportsThreads]);
 

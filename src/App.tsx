@@ -197,6 +197,8 @@ export const App: React.FC = () => {
   const prevNotifyCountRef = useRef<number>(0);
   const selectedDialogRef = useRef<string | null>(null);
   const prefetchedRef = useRef(false);
+  const syncInFlightRef = useRef(false);
+  const syncQueuedRef = useRef(false);
 
   selectedDialogRef.current = selectedDialogId;
 
@@ -313,11 +315,13 @@ export const App: React.FC = () => {
   const mergedDialogs = useMemo(() => {
     const byId = new Map<string, RecentItem>();
     for (const item of recentItems) {
-      byId.set(item.id, item);
+      const sid = String(item.id);
+      byId.set(sid, { ...item, id: sid });
     }
     for (const ch of channelItems) {
-      if (!byId.has(ch.id)) {
-        byId.set(ch.id, ch);
+      const sid = String(ch.id);
+      if (!byId.has(sid)) {
+        byId.set(sid, { ...ch, id: sid });
       }
     }
     return [...byId.values()].sort((a, b) => {
@@ -347,22 +351,29 @@ export const App: React.FC = () => {
   // Background poll + rock-solid notification engine
   const syncNow = useCallback(async () => {
     if (!profile) return;
+    if (syncInFlightRef.current) {
+      syncQueuedRef.current = true;
+      return;
+    }
+    syncInFlightRef.current = true;
     setSyncState('syncing');
     try {
       const { recent, channels, counters: freshCounters } = await getRecentChatsAndChannels();
-      setRecentItems(recent);
-      setChannelItems(channels);
+      const normRecent = recent.map((item) => ({ ...item, id: String(item.id) }));
+      const normChannels = channels.map((ch) => ({ ...ch, id: String(ch.id) }));
+      setRecentItems(normRecent);
+      setChannelItems(normChannels);
       setCounters(freshCounters);
       setSyncState('ok');
 
-      void cacheSet('recent', recent);
-      void cacheSet('channels', channels);
+      void cacheSet('recent', normRecent);
+      void cacheSet('channels', normChannels);
 
       const myIdNum = Number(profile.ID);
       const mutedSet = extractMutedChatIds(freshCounters.CHAT_MUTED);
       const allNow = new Map<string, RecentItem>();
-      for (const item of recent) allNow.set(item.id, item);
-      for (const ch of channels) {
+      for (const item of normRecent) allNow.set(item.id, item);
+      for (const ch of normChannels) {
         if (!allNow.has(ch.id)) allNow.set(ch.id, ch);
       }
 
@@ -552,6 +563,12 @@ export const App: React.FC = () => {
       }
     } catch {
       setSyncState('error');
+    } finally {
+      syncInFlightRef.current = false;
+      if (syncQueuedRef.current) {
+        syncQueuedRef.current = false;
+        void syncNow();
+      }
     }
   }, [profile, config.notificationsEnabled, config.soundEnabled, config.notifyMutedOnMention]);
 
