@@ -174,6 +174,32 @@ export interface ChatFile {
   image?: { width: number; height: number } | false;
 }
 
+export interface BitrixAttachLinkItem {
+  NAME?: string;
+  LINK?: string;
+  DESC?: string;
+  DESCRIPTION?: string;
+  PREVIEW?: string;
+  IMAGE?: string;
+  WIDTH?: number;
+  HEIGHT?: number;
+  HTML?: string;
+}
+
+export interface BitrixAttachImageItem {
+  NAME?: string;
+  LINK?: string;
+  PREVIEW?: string;
+  WIDTH?: number;
+  HEIGHT?: number;
+}
+
+export interface BitrixAttachFileItem {
+  NAME?: string;
+  LINK?: string;
+  SIZE?: number;
+}
+
 export interface BitrixAttachBlock {
   USER?: Array<{
     NAME?: string;
@@ -191,7 +217,10 @@ export interface BitrixAttachBlock {
     LINK?: string;
   }>;
   MESSAGE?: string;
-  LINK?: { NAME?: string; LINK?: string; DESC?: string };
+  LINK?: BitrixAttachLinkItem | BitrixAttachLinkItem[];
+  RICH_LINK?: BitrixAttachLinkItem | BitrixAttachLinkItem[];
+  IMAGE?: BitrixAttachImageItem | BitrixAttachImageItem[];
+  FILE?: BitrixAttachFileItem | BitrixAttachFileItem[];
   HTML?: string;
 }
 

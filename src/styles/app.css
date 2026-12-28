@@ -1079,15 +1079,39 @@ button {
   word-break: break-word;
 }
 
+.attach-link-list,
+.attach-image-list,
+.attach-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .attach-link-block {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  align-items: flex-start;
+  gap: 4px;
 }
 
 .attach-link-desc {
-  font-size: 12px;
+  font-size: 12.5px;
+  line-height: 1.4;
   color: var(--text-secondary);
+}
+
+.attach-rich-img {
+  display: block;
+  margin-top: 4px;
+  max-width: 340px;
+  max-height: 220px;
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  object-fit: cover;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
 }
 
 .attach-message-block {
