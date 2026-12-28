@@ -1,0 +1,469 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Bell, LogOut, Trash2, Sun, Moon, Check, Upload, X, HardDrive } from 'lucide-react';
+import {
+  clearConfig,
+  clearCustomWallpaper,
+  clearMediaCache,
+  getMediaCacheStats,
+  saveConfig,
+  saveCustomWallpaper,
+  type MediaCacheStats,
+} from '../services/bitrixApi';
+import { formatFileSize } from '../services/bbcode';
+import { cacheClearAll } from '../services/localCache';
+import { dispatchDesktopNotification } from '../services/notifier';
+import type { AppConfig, BitrixProfile, ChatBackgroundId } from '../types/bitrix';
+
+const WALLPAPER_OPTIONS: Array<{ id: ChatBackgroundId; label: string; preview?: string }> = [
+  { id: 'none', label: 'Без фона' },
+  { id: 'doodle', label: 'Паттерн Dev', preview: '/wallpapers/doodle.jpg' },
+  { id: 'aurora', label: 'Северное сияние', preview: '/wallpapers/aurora.png' },
+  { id: 'topo', label: 'Топография', preview: '/wallpapers/topo.jpg' },
+];
+
+interface SettingsViewProps {
+  config: AppConfig;
+  profile: BitrixProfile;
+  portalOrigin: string;
+  customWallpaperUrl: string | null;
+  onCustomWallpaperChange: (url: string | null) => void;
+  onConfigChange: (next: AppConfig) => void;
+  onDisconnect: () => void;
+}
+
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  config,
+  profile,
+  portalOrigin,
+  customWallpaperUrl,
+  onCustomWallpaperChange,
+  onConfigChange,
+  onDisconnect,
+}) => {
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [uploadingBg, setUploadingBg] = useState(false);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [cacheStats, setCacheStats] = useState<MediaCacheStats>({ filesCount: 0, totalBytes: 0 });
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const refreshCacheStats = useCallback(async () => {
+    const stats = await getMediaCacheStats();
+    setCacheStats(stats);
+  }, []);
+
+  useEffect(() => {
+    void refreshCacheStats();
+  }, [refreshCacheStats]);
+
+  const update = async (patch: Partial<AppConfig>) => {
+    const next = { ...config, ...patch };
+    const saved = await saveConfig(next);
+    onConfigChange(saved);
+  };
+
+  const handleTestNotification = async () => {
+    await dispatchDesktopNotification(
+      'B24 Alt — проверка уведомлений',
+      'Если вы видите это окно, системные уведомления Windows работают исправно!',
+      config.soundEnabled
+    );
+    setStatusMsg('Тестовое уведомление отправлено.');
+    setTimeout(() => setStatusMsg(''), 3000);
+  };
+
+  const handleClearCache = async () => {
+    if (clearingCache) return;
+    setClearingCache(true);
+    try {
+      await Promise.all([cacheClearAll(), clearMediaCache()]);
+      await refreshCacheStats();
+      setStatusMsg('Кэш сообщений, задач и изображений полностью очищен.');
+      setTimeout(() => setStatusMsg(''), 3500);
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
+  const handlePickCustomFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMsg('');
+
+    if (!file.type.startsWith('image/')) {
+      setErrorMsg('Выберите файл изображения (PNG, JPG, WebP или GIF).');
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      setErrorMsg('Файл слишком большой (максимум 20 МБ).');
+      return;
+    }
+
+    setUploadingBg(true);
+    try {
+      const buf = await file.arrayBuffer();
+      const dataUrl = await saveCustomWallpaper(new Uint8Array(buf), file.type);
+      onCustomWallpaperChange(dataUrl);
+      await update({ chatBackground: 'custom' });
+      setStatusMsg('Собственный фон установлен и сохранён.');
+      setTimeout(() => setStatusMsg(''), 3000);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingBg(false);
+    }
+  };
+
+  const handleRemoveCustomWallpaper = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    await clearCustomWallpaper();
+    onCustomWallpaperChange(null);
+    if (config.chatBackground === 'custom') {
+      await update({ chatBackground: 'doodle' });
+    }
+  };
+
+  const handleLogout = async () => {
+    await Promise.all([clearConfig(), cacheClearAll(), clearMediaCache()]);
+    onDisconnect();
+  };
+
+  return (
+    <div className="settings-page">
+      <h2 style={{ marginTop: 0, marginBottom: 18 }}>Настройки B24 Alt</h2>
+
+      <div className="settings-section">
+        <h3>Учётная запись Bitrix24</h3>
+        <div className="setting-row">
+          <div>
+            <strong>
+              {profile.NAME} {profile.LAST_NAME}
+            </strong>
+            <div className="setting-desc">
+              ID: {profile.ID} • Портал: {portalOrigin || '—'}
+            </div>
+          </div>
+          <button className="icon-btn danger" onClick={handleLogout}>
+            <LogOut size={15} /> Сменить вебхук
+          </button>
+        </div>
+      </div>
+
+      <div className="settings-section">
+        <h3>Внешний вид</h3>
+        <div className="setting-row">
+          <div>
+            <strong>Тема оформления</strong>
+            <div className="setting-desc">Мгновенное переключение между тёмной и светлой темой</div>
+          </div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              className={`icon-btn${config.theme === 'dark' ? ' primary' : ''}`}
+              onClick={() => void update({ theme: 'dark' })}
+            >
+              <Moon size={14} /> Тёмная
+            </button>
+            <button
+              className={`icon-btn${config.theme === 'light' ? ' primary' : ''}`}
+              onClick={() => void update({ theme: 'light' })}
+            >
+              <Sun size={14} /> Светлая
+            </button>
+          </div>
+        </div>
+
+        <div className="setting-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div>
+              <strong>Фон чатов</strong>
+              <div className="setting-desc">Выберите фоновое изображение для переписок</div>
+            </div>
+            {(config.chatBackground || 'doodle') !== 'none' && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--text-secondary)' }}>
+                <span>Яркость: {config.chatBackgroundOpacity ?? 85}%</span>
+                <input
+                  type="range"
+                  min={15}
+                  max={100}
+                  step={5}
+                  value={config.chatBackgroundOpacity ?? 85}
+                  onChange={(e) => void update({ chatBackgroundOpacity: Number(e.target.value) })}
+                  style={{ width: 96, accentColor: 'var(--accent)' }}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="wallpaper-grid">
+            {WALLPAPER_OPTIONS.map((wp) => {
+              const active = (config.chatBackground || 'doodle') === wp.id;
+              return (
+                <button
+                  key={wp.id}
+                  className={`wallpaper-card${active ? ' active' : ''}`}
+                  onClick={() => void update({ chatBackground: wp.id })}
+                >
+                  <div
+                    className="wallpaper-thumb"
+                    style={
+                      wp.preview
+                        ? { backgroundImage: `url('${wp.preview}')` }
+                        : { background: 'var(--bg-canvas)' }
+                    }
+                  >
+                    {!wp.preview && <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Сплошной</span>}
+                  </div>
+                  <span className="wallpaper-label">{wp.label}</span>
+                </button>
+              );
+            })}
+
+            {/* Custom user wallpaper tile */}
+            <div
+              role="button"
+              tabIndex={0}
+              className={`wallpaper-card${config.chatBackground === 'custom' ? ' active' : ''}`}
+              onClick={() => {
+                if (customWallpaperUrl) {
+                  void update({ chatBackground: 'custom' });
+                } else {
+                  fileInputRef.current?.click();
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  if (customWallpaperUrl) void update({ chatBackground: 'custom' });
+                  else fileInputRef.current?.click();
+                }
+              }}
+            >
+              <div
+                className="wallpaper-thumb"
+                style={
+                  customWallpaperUrl
+                    ? { backgroundImage: `url("${customWallpaperUrl}")`, position: 'relative' }
+                    : { background: 'var(--bg-canvas)', position: 'relative' }
+                }
+              >
+                {!customWallpaperUrl && (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--text-secondary)' }}>
+                    <Upload size={13} /> {uploadingBg ? '...' : 'Выбрать'}
+                  </span>
+                )}
+                {customWallpaperUrl && (
+                  <button
+                    className="wallpaper-remove-btn"
+                    title="Удалить свой фон"
+                    onClick={(e) => void handleRemoveCustomWallpaper(e)}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+              <span className="wallpaper-label">Своё фото</span>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              style={{ display: 'none' }}
+              onChange={(e) => void handlePickCustomFile(e)}
+            />
+            <button
+              className="icon-btn"
+              disabled={uploadingBg}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Upload size={14} /> {customWallpaperUrl ? 'Заменить своё фото...' : 'Загрузить своё фото...'}
+            </button>
+          </div>
+
+          {errorMsg && <div className="alert-error" style={{ marginTop: 4 }}>{errorMsg}</div>}
+        </div>
+
+        <div className="setting-row">
+          <div>
+            <strong>Режим прозрачности (стекло)</strong>
+            <div className="setting-desc">
+              Полупрозрачная размытая подложка для сообщений, верхней шапки и поля ввода
+            </div>
+          </div>
+          <button
+            className={`toggle-switch${config.glassMode ? ' on' : ''}`}
+            onClick={() => void update({ glassMode: !config.glassMode })}
+            aria-label="Включить режим прозрачности"
+          />
+        </div>
+
+        {config.glassMode && (
+          <div className="glass-controls-box">
+            <div className="glass-slider-row">
+              <div className="glass-slider-label">
+                <span>Уровень прозрачности подложки</span>
+                <strong>{config.glassTransparency ?? 35}%</strong>
+              </div>
+              <input
+                type="range"
+                min={5}
+                max={85}
+                step={5}
+                value={config.glassTransparency ?? 35}
+                onChange={(e) => void update({ glassTransparency: Number(e.target.value) })}
+                style={{ width: '100%', accentColor: 'var(--accent)' }}
+              />
+            </div>
+
+            <div className="glass-slider-row">
+              <div className="glass-slider-label">
+                <span>Уровень размытия (Blur)</span>
+                <strong>{config.glassBlur ?? 12} px</strong>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={28}
+                step={1}
+                value={config.glassBlur ?? 12}
+                onChange={(e) => void update({ glassBlur: Number(e.target.value) })}
+                style={{ width: '100%', accentColor: 'var(--accent)' }}
+              />
+            </div>
+
+            <div className="glass-live-preview">
+              <div className="glass-preview-bar">Верхняя плашка чата</div>
+              <div className="glass-preview-bubbles">
+                <div className="msg-bubble" style={{ maxWidth: '75%', fontSize: 12.5 }}>
+                  Входящее сообщение со стеклянной подложкой
+                </div>
+                <div className="msg-row own" style={{ maxWidth: '75%' }}>
+                  <div className="msg-bubble" style={{ fontSize: 12.5 }}>
+                    Исходящее сообщение
+                  </div>
+                </div>
+              </div>
+              <div className="glass-preview-bar">Поле ввода сообщения...</div>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="settings-section">
+        <h3>Уведомления и синхронизация</h3>
+
+        <div className="setting-row">
+          <div>
+            <strong>Системные уведомления Windows</strong>
+            <div className="setting-desc">
+              Показывать всплывающие уведомления о новых сообщениях в чатах, задачах и тредах
+            </div>
+          </div>
+          <button
+            className={`toggle-switch${config.notificationsEnabled ? ' on' : ''}`}
+            onClick={() => void update({ notificationsEnabled: !config.notificationsEnabled })}
+            aria-label="Включить уведомления"
+          />
+        </div>
+
+        <div className="setting-row">
+          <div>
+            <strong>Звуковой сигнал</strong>
+            <div className="setting-desc">Короткий мягкий звук при входящем сообщении</div>
+          </div>
+          <button
+            className={`toggle-switch${config.soundEnabled ? ' on' : ''}`}
+            onClick={() => void update({ soundEnabled: !config.soundEnabled })}
+            aria-label="Включить звук"
+          />
+        </div>
+
+        <div className="setting-row">
+          <div>
+            <strong>Уведомлять при @упоминании даже в заглушенных чатах</strong>
+            <div className="setting-desc">
+              Не пропустите личное обращение к вам, даже если чат на беззвучном режиме
+            </div>
+          </div>
+          <button
+            className={`toggle-switch${config.notifyMutedOnMention ? ' on' : ''}`}
+            onClick={() => void update({ notifyMutedOnMention: !config.notifyMutedOnMention })}
+            aria-label="Уведомлять при упоминаниях"
+          />
+        </div>
+
+        <div className="setting-row">
+          <div>
+            <strong>Сворачивать в трей при закрытии окна</strong>
+            <div className="setting-desc">
+              Программа продолжит отслеживать сообщения в фоне и присылать уведомления
+            </div>
+          </div>
+          <button
+            className={`toggle-switch${config.minimizeToTray ? ' on' : ''}`}
+            onClick={() => void update({ minimizeToTray: !config.minimizeToTray })}
+            aria-label="Сворачивать в трей"
+          />
+        </div>
+
+        <div className="setting-row">
+          <div>
+            <strong>Интервал проверки новых сообщений</strong>
+            <div className="setting-desc">
+              Рекомендуется 3–5 секунд (1 пакетный запрос, не нагружает лимиты Bitrix24)
+            </div>
+          </div>
+          <select
+            className="text-input"
+            style={{ width: 120, height: 34 }}
+            value={config.pollIntervalSec}
+            onChange={(e) => void update({ pollIntervalSec: Number(e.target.value) })}
+          >
+            <option value={3}>3 сек</option>
+            <option value={4}>4 сек</option>
+            <option value={5}>5 сек</option>
+            <option value={10}>10 сек</option>
+            <option value={15}>15 сек</option>
+          </select>
+        </div>
+
+        <div style={{ marginTop: 12, display: 'flex', gap: 10 }}>
+          <button className="icon-btn" onClick={handleTestNotification}>
+            <Bell size={14} /> Проверить уведомление
+          </button>
+        </div>
+      </div>
+
+      <div className="settings-section">
+        <h3>Хранилище и кэш</h3>
+        <div className="setting-row">
+          <div>
+            <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <HardDrive size={15} /> Локальный кэш
+            </strong>
+            <div className="setting-desc">
+              Кэш сообщений, задач и изображений ({cacheStats.filesCount} изобр. •{' '}
+              {cacheStats.totalBytes > 0 ? formatFileSize(cacheStats.totalBytes) : '0 Б'})
+            </div>
+          </div>
+          <button
+            className="icon-btn danger"
+            disabled={clearingCache}
+            onClick={() => void handleClearCache()}
+          >
+            <Trash2 size={15} /> {clearingCache ? 'Очистка...' : 'Очистить кэш'}
+          </button>
+        </div>
+      </div>
+
+      {statusMsg && (
+        <div className="alert-success" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <Check size={15} /> {statusMsg}
+        </div>
+      )}
+    </div>
+  );
+};

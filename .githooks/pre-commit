@@ -1,0 +1,7 @@
+#!/usr/bin/env sh
+# Блокирует случайный коммит секретного URL вебхука Bitrix24 в публичный репозиторий.
+if git diff --cached --diff-filter=ACM -U0 | grep -E "https?://[^/]+/rest/[0-9]+/[a-zA-Z0-9]{10,}" >/dev/null 2>&1; then
+  echo "ОШИБКА: обнаружен URL входящего вебхука Bitrix24 в индексированных изменениях!"
+  echo "Удалите секретный URL перед коммитом (используйте .env.local)."
+  exit 1
+fi
