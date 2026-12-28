@@ -40,6 +40,68 @@ function extractTaskId(text: string): string | null {
   return m ? m[1] : null;
 }
 
+type ResolvedNotifyTarget =
+  | { kind: 'task'; taskId: string }
+  | { kind: 'dialog'; dialogId: string; messageId?: number }
+  | null;
+
+function resolveNotificationTarget(n: BitrixNotification): ResolvedNotifyTarget {
+  const text = n.text || '';
+  const tag = n.notify_tag || '';
+  const attachJson = Array.isArray(n.params?.ATTACH) ? JSON.stringify(n.params.ATTACH) : '';
+  const combined = `${text}\n${attachJson}`;
+
+  // 1. Direct task link in text/attach or TASKS tag
+  const taskIdFromUrl = extractTaskId(combined);
+  if (taskIdFromUrl) return { kind: 'task', taskId: taskIdFromUrl };
+  const taskTagMatch = tag.match(/TASKS\|(?:TASK|COMMENT)\|(\d+)/i);
+  if (taskTagMatch) return { kind: 'task', taskId: taskTagMatch[1] };
+
+  // 2. Explicit [CONTEXT=chat123/456], [CHAT=123], or IM_DIALOG=chat123 link
+  const ctxMatch = combined.match(/\[CONTEXT=(chat\d+|\d+)(?:\/(\d+))?\]/i);
+  if (ctxMatch) {
+    return {
+      kind: 'dialog',
+      dialogId: ctxMatch[1],
+      messageId: ctxMatch[2] ? Number(ctxMatch[2]) : undefined,
+    };
+  }
+  const chatTagBb = combined.match(/\[CHAT=(\d+)\]/i);
+  if (chatTagBb) {
+    return { kind: 'dialog', dialogId: `chat${chatTagBb[1]}` };
+  }
+  const imDialogUrl = combined.match(/IM_DIALOG=(chat\d+|\d+)/i);
+  if (imDialogUrl) {
+    const msgMatch = combined.match(/IM_MESSAGE=(\d+)/i);
+    return {
+      kind: 'dialog',
+      dialogId: imDialogUrl[1],
+      messageId: msgMatch ? Number(msgMatch[1]) : undefined,
+    };
+  }
+
+  // 3. Bitrix IM notify_tag formats like IM|CHAT|1234, IM|MENTION|chat1234|567, IM|LIKE|chat1234|567, IM|MESS|123
+  const imChatTag = tag.match(/IM\|[^|]*\|chat(\d+)(?:\|(\d+))?/i);
+  if (imChatTag) {
+    return {
+      kind: 'dialog',
+      dialogId: `chat${imChatTag[1]}`,
+      messageId: imChatTag[2] ? Number(imChatTag[2]) : undefined,
+    };
+  }
+  const imChatNumeric = tag.match(/IM\|CHAT\|(\d+)/i);
+  if (imChatNumeric) {
+    return { kind: 'dialog', dialogId: `chat${imChatNumeric[1]}` };
+  }
+
+  // 4. Fallback for IM notifications from a colleague (e.g. reaction/mention in 1-on-1 dialog)
+  if (n.notify_module === 'im' && n.author_id > 0) {
+    return { kind: 'dialog', dialogId: String(n.author_id) };
+  }
+
+  return null;
+}
+
 export const NotificationsView: React.FC<NotificationsViewProps> = ({
   myUserId,
   portalOrigin,
@@ -230,10 +292,29 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
               const authorName = author?.name || n.notify_title || 'Bitrix24';
               const moduleLabel =
                 (n.notify_module && MODULE_LABELS[n.notify_module]) || n.notify_module || '';
-              const linkedTaskId = extractTaskId(n.text || '');
+              const target = resolveNotificationTarget(n);
+
+              const openNotifyTarget = () => {
+                if (!target) return;
+                if (isUnread) void handleMarkRead(n.id);
+                if (target.kind === 'task') {
+                  onOpenTask(target.taskId);
+                } else {
+                  onNavigateInternal(target.dialogId, target.messageId, authorName);
+                }
+              };
 
               return (
-                <div key={n.id} className={`notify-card${isUnread ? ' unread' : ''}`}>
+                <div
+                  key={n.id}
+                  className={`notify-card${isUnread ? ' unread' : ''}${target ? ' clickable' : ''}`}
+                  onClick={(e) => {
+                    if (!target) return;
+                    const el = e.target as HTMLElement | null;
+                    if (el?.closest('button, a, .clickable-user')) return;
+                    openNotifyTarget();
+                  }}
+                >
                   <div
                     className={n.author_id > 0 ? 'clickable-user' : undefined}
                     onClick={() => {
@@ -286,16 +367,15 @@ export const NotificationsView: React.FC<NotificationsViewProps> = ({
                     )}
 
                     <div className="notify-card-actions">
-                      {linkedTaskId && (
+                      {target && (
                         <button
                           className="icon-btn"
                           style={{ height: 26, fontSize: 12 }}
-                          onClick={() => {
-                            if (isUnread) void handleMarkRead(n.id);
-                            onOpenTask(linkedTaskId);
-                          }}
+                          onClick={openNotifyTarget}
                         >
-                          Открыть задачу #{linkedTaskId}
+                          {target.kind === 'task'
+                            ? `Открыть задачу #${target.taskId}`
+                            : 'Перейти в чат'}
                         </button>
                       )}
                       {isUnread && (

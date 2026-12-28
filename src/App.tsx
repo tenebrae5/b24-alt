@@ -54,7 +54,12 @@ import {
   setChatSnapshotSync,
 } from './services/chatMemoryStore';
 import { cacheGet, cacheSet } from './services/localCache';
-import { dispatchDesktopNotification, ensureNotificationPermission } from './services/notifier';
+import {
+  dispatchDesktopNotification,
+  ensureNotificationPermission,
+  subscribeNotificationClicks,
+  type NotificationTarget,
+} from './services/notifier';
 import type {
   AppConfig,
   AppUpdateInfo,
@@ -448,7 +453,13 @@ export const App: React.FC = () => {
             void dispatchDesktopNotification(
               `${titlePrefix}${item.title}`,
               preview.slice(0, 160),
-              config.soundEnabled
+              config.soundEnabled,
+              {
+                kind: 'dialog',
+                dialogId,
+                title: item.title,
+                messageId: msgId > 0 ? msgId : undefined,
+              }
             );
           }
         }
@@ -477,7 +488,13 @@ export const App: React.FC = () => {
               void dispatchDesktopNotification(
                 `Задача: ${chatInfo?.name || `#${cid}`}`,
                 author ? `${author}: ${bodyText.slice(0, 140)}` : bodyText.slice(0, 150),
-                config.soundEnabled
+                config.soundEnabled,
+                {
+                  kind: 'task',
+                  dialogId: taskDialogId,
+                  taskId: chatInfo?.entity_id || undefined,
+                  title: chatInfo?.name || `Задача #${cid}`,
+                }
               );
             })();
           }
@@ -502,7 +519,12 @@ export const App: React.FC = () => {
               void dispatchDesktopNotification(
                 `💬 Комментарий — ${author}`,
                 bodyText.slice(0, 160),
-                config.soundEnabled
+                config.soundEnabled,
+                {
+                  kind: 'comment',
+                  dialogId: commentDialogId,
+                  title: `Комментарии — ${author}`,
+                }
               );
             })();
           }
@@ -518,7 +540,8 @@ export const App: React.FC = () => {
           void dispatchDesktopNotification(
             'Новое уведомление Bitrix24',
             `Непрочитанных уведомлений: ${nextNotifyCount}`,
-            config.soundEnabled
+            config.soundEnabled,
+            { kind: 'notify' }
           );
         }
       }
@@ -722,6 +745,35 @@ export const App: React.FC = () => {
     },
     []
   );
+
+  const handleOpenTaskByIdRef = useRef(handleOpenTaskById);
+  const handleNavigateInternalRef = useRef(handleNavigateInternal);
+  handleOpenTaskByIdRef.current = handleOpenTaskById;
+  handleNavigateInternalRef.current = handleNavigateInternal;
+
+  // Open the originating chat / task / notifications tab when user clicks a desktop toast
+  useEffect(() => {
+    let disposed = false;
+    let cleanup: (() => void) | null = null;
+    void subscribeNotificationClicks((target: NotificationTarget) => {
+      if (target.kind === 'task' && target.taskId) {
+        handleOpenTaskByIdRef.current(target.taskId);
+      } else if (target.dialogId) {
+        handleNavigateInternalRef.current(target.dialogId, target.messageId, target.title);
+      } else if (target.kind === 'notify') {
+        setSelectedTask(null);
+        setActiveThread(null);
+        setNavSection('notifications');
+      }
+    }).then((unsub) => {
+      if (disposed) unsub();
+      else cleanup = unsub;
+    });
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, []);
 
   const mutedSet = useMemo(
     () => extractMutedChatIds(counters.CHAT_MUTED),

@@ -1169,6 +1169,15 @@ button {
   background: var(--bg-surface);
 }
 
+.notify-card.clickable {
+  cursor: pointer;
+}
+
+.notify-card.clickable:hover {
+  border-color: var(--accent);
+  background: var(--bg-surface-hover);
+}
+
 .notify-card-body {
   flex: 1;
   min-width: 0;

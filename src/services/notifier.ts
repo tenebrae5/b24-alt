@@ -1,5 +1,7 @@
+import { invoke } from '@tauri-apps/api/core';
 import {
   isPermissionGranted,
+  onAction,
   requestPermission,
   sendNotification,
 } from '@tauri-apps/plugin-notification';
@@ -7,6 +9,60 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 
 const isTauriEnv = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+export interface NotificationTarget {
+  kind: 'dialog' | 'task' | 'comment' | 'notify';
+  dialogId?: string;
+  taskId?: string;
+  title?: string;
+  messageId?: number;
+}
+
+let activeClickHandler: ((target: NotificationTarget) => void) | null = null;
+
+function parseTargetFromExtra(extra: unknown): NotificationTarget | null {
+  if (!extra || typeof extra !== 'object') return null;
+  const obj = extra as Record<string, unknown>;
+  const kind = obj.kind;
+  if (kind !== 'dialog' && kind !== 'task' && kind !== 'comment' && kind !== 'notify') {
+    return null;
+  }
+  return {
+    kind,
+    dialogId: typeof obj.dialogId === 'string' && obj.dialogId ? obj.dialogId : undefined,
+    taskId: typeof obj.taskId === 'string' && obj.taskId ? obj.taskId : undefined,
+    title: typeof obj.title === 'string' && obj.title ? obj.title : undefined,
+    messageId: typeof obj.messageId === 'number' && obj.messageId > 0 ? obj.messageId : undefined,
+  };
+}
+
+export async function subscribeNotificationClicks(
+  handler: (target: NotificationTarget) => void
+): Promise<() => void> {
+  activeClickHandler = handler;
+
+  if (!isTauriEnv()) {
+    return () => {
+      if (activeClickHandler === handler) activeClickHandler = null;
+    };
+  }
+
+  try {
+    const listener = await onAction((event) => {
+      void invoke('focus_main_window').catch(() => {});
+      const target = parseTargetFromExtra(event.notification?.extra) || { kind: 'notify' };
+      activeClickHandler?.(target);
+    });
+    return () => {
+      if (activeClickHandler === handler) activeClickHandler = null;
+      void listener.unregister().catch(() => {});
+    };
+  } catch {
+    return () => {
+      if (activeClickHandler === handler) activeClickHandler = null;
+    };
+  }
+}
 
 let audioCtx: AudioContext | null = null;
 
@@ -64,7 +120,8 @@ export async function ensureNotificationPermission(): Promise<boolean> {
 export async function dispatchDesktopNotification(
   title: string,
   body: string,
-  withSound: boolean
+  withSound: boolean,
+  target?: NotificationTarget
 ): Promise<void> {
   if (withSound) {
     playNotificationSound();
@@ -74,12 +131,22 @@ export async function dispatchDesktopNotification(
     if (isTauriEnv()) {
       const ok = await ensureNotificationPermission();
       if (ok) {
-        sendNotification({ title, body });
+        sendNotification({
+          title,
+          body,
+          extra: target ? { ...target } : undefined,
+        });
       }
       return;
     }
     if ('Notification' in window && Notification.permission === 'granted') {
-      new Notification(title, { body });
+      const notif = new Notification(title, { body });
+      if (target) {
+        notif.onclick = () => {
+          window.focus();
+          activeClickHandler?.(target);
+        };
+      }
     }
   } catch {
     // non-fatal

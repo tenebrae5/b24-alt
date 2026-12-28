@@ -668,6 +668,100 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   }, [refreshSignal]);
 
+  // Live background sync for reactions (add & remove), read ticks (✓ -> ✓✓), and comment counts
+  useEffect(() => {
+    if (!chatIdNum || chatIdNum <= 0) return;
+    let cancelled = false;
+
+    const timer = window.setInterval(() => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      void getChatReactionsV2(chatIdNum, { limit: 40 })
+        .then((v2) => {
+          if (cancelled) return;
+
+          if (Object.keys(v2.users).length > 0) {
+            setUsers((prev) => {
+              let hasNew = false;
+              for (const k of Object.keys(v2.users)) {
+                if (!prev[Number(k)]) {
+                  hasNew = true;
+                  break;
+                }
+              }
+              return hasNew ? { ...prev, ...v2.users } : prev;
+            });
+          }
+
+          let updatedReactionsSnapshot: Record<number, MessageReactions> | null = null;
+          if (v2.messageIds.length > 0 || Object.keys(v2.reactions).length > 0) {
+            setReactionsMap((prev) => {
+              const next: Record<number, MessageReactions> = { ...prev };
+              for (const mid of v2.messageIds) {
+                if (v2.reactions[mid]) {
+                  next[mid] = v2.reactions[mid];
+                } else {
+                  delete next[mid];
+                }
+              }
+              for (const [k, rx] of Object.entries(v2.reactions)) {
+                next[Number(k)] = rx;
+              }
+              if (JSON.stringify(prev) === JSON.stringify(next)) {
+                return prev;
+              }
+              updatedReactionsSnapshot = next;
+              return next;
+            });
+          }
+
+          if (Object.keys(v2.viewedByOthersByMessage).length > 0) {
+            setViewedByOthers((prev) => {
+              let changed = false;
+              for (const [k, val] of Object.entries(v2.viewedByOthersByMessage)) {
+                if (prev[Number(k)] !== val) {
+                  changed = true;
+                  break;
+                }
+              }
+              if (!changed) return prev;
+              return { ...prev, ...v2.viewedByOthersByMessage };
+            });
+          }
+
+          if (supportsThreads && Object.keys(v2.commentInfo).length > 0) {
+            setCommentThreads((prev) => ({ ...prev, ...v2.commentInfo }));
+          }
+
+          const existingSnap = getChatSnapshotSync(dialogId);
+          if (existingSnap) {
+            const nextSnapReactions =
+              updatedReactionsSnapshot || { ...existingSnap.reactions, ...v2.reactions };
+            setChatSnapshotSync(dialogId, {
+              ...existingSnap,
+              users: { ...existingSnap.users, ...v2.users },
+              viewedByOthersByMessage: {
+                ...existingSnap.viewedByOthersByMessage,
+                ...v2.viewedByOthersByMessage,
+              },
+              reactions: nextSnapReactions,
+              commentInfo: supportsThreads
+                ? { ...existingSnap.commentInfo, ...v2.commentInfo }
+                : existingSnap.commentInfo,
+              updatedAt: Date.now(),
+            });
+          }
+        })
+        .catch(() => {
+          // non-fatal background tick
+        });
+    }, 4000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [chatIdNum, dialogId, supportsThreads]);
+
   // Auto-scroll only when a genuinely new latest message arrives
   useEffect(() => {
     const newest = messages[messages.length - 1];

@@ -313,8 +313,8 @@ export async function checkGithubUpdate(): Promise<AppUpdateInfo> {
   }
   return {
     available: false,
-    currentVersion: '0.2.4',
-    latestVersion: '0.2.4',
+    currentVersion: '0.2.5',
+    latestVersion: '0.2.5',
     releaseUrl: 'https://github.com/tenebrae5/b24-alt/releases',
     releaseNotes: '',
     installerUrl: null,
@@ -579,6 +579,7 @@ export async function getChatReactionsV2(
   replyIdByMessage: Record<number, number>;
   forwardByMessage: Record<number, { userId?: number }>;
   viewedByOthersByMessage: Record<number, boolean>;
+  messageIds: number[];
 }> {
   if (!chatId || chatId <= 0) {
     return {
@@ -589,6 +590,7 @@ export async function getChatReactionsV2(
       replyIdByMessage: {},
       forwardByMessage: {},
       viewedByOthersByMessage: {},
+      messageIds: [],
     };
   }
   try {
@@ -655,9 +657,11 @@ export async function getChatReactionsV2(
     const replyIdByMessage: Record<number, number> = {};
     const forwardByMessage: Record<number, { userId?: number }> = {};
     const viewedByOthersByMessage: Record<number, boolean> = {};
+    const messageIds: number[] = [];
     for (const rawM of res.result?.messages || []) {
       const id = Number(rawM?.id || 0);
       if (!id) continue;
+      messageIds.push(id);
       if (typeof rawM.viewedByOthers === 'boolean') {
         viewedByOthersByMessage[id] = rawM.viewedByOthers;
       }
@@ -684,6 +688,7 @@ export async function getChatReactionsV2(
       replyIdByMessage,
       forwardByMessage,
       viewedByOthersByMessage,
+      messageIds,
     };
   } catch {
     return {
@@ -694,6 +699,7 @@ export async function getChatReactionsV2(
       replyIdByMessage: {},
       forwardByMessage: {},
       viewedByOthersByMessage: {},
+      messageIds: [],
     };
   }
 }
