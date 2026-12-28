@@ -1,6 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Bell, LogOut, Trash2, Sun, Moon, Check, Upload, X, HardDrive } from 'lucide-react';
 import {
+  ArrowUpCircle,
+  Bell,
+  LogOut,
+  Trash2,
+  Sun,
+  Moon,
+  Check,
+  Upload,
+  X,
+  HardDrive,
+  RefreshCw,
+} from 'lucide-react';
+import {
+  checkGithubUpdate,
   clearConfig,
   clearCustomWallpaper,
   clearMediaCache,
@@ -12,7 +25,7 @@ import {
 import { formatFileSize } from '../services/bbcode';
 import { cacheClearAll } from '../services/localCache';
 import { dispatchDesktopNotification } from '../services/notifier';
-import type { AppConfig, BitrixProfile, ChatBackgroundId } from '../types/bitrix';
+import type { AppConfig, AppUpdateInfo, BitrixProfile, ChatBackgroundId } from '../types/bitrix';
 
 const WALLPAPER_OPTIONS: Array<{ id: ChatBackgroundId; label: string; preview?: string }> = [
   { id: 'none', label: 'Без фона' },
@@ -26,6 +39,9 @@ interface SettingsViewProps {
   profile: BitrixProfile;
   portalOrigin: string;
   customWallpaperUrl: string | null;
+  updateInfo: AppUpdateInfo | null;
+  onUpdateInfoChange: (info: AppUpdateInfo) => void;
+  onOpenUpdateModal: () => void;
   onCustomWallpaperChange: (url: string | null) => void;
   onConfigChange: (next: AppConfig) => void;
   onDisconnect: () => void;
@@ -36,6 +52,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   profile,
   portalOrigin,
   customWallpaperUrl,
+  updateInfo,
+  onUpdateInfoChange,
+  onOpenUpdateModal,
   onCustomWallpaperChange,
   onConfigChange,
   onDisconnect,
@@ -44,6 +63,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [uploadingBg, setUploadingBg] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [cacheStats, setCacheStats] = useState<MediaCacheStats>({ filesCount: 0, totalBytes: 0 });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -121,6 +141,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onCustomWallpaperChange(null);
     if (config.chatBackground === 'custom') {
       await update({ chatBackground: 'doodle' });
+    }
+  };
+
+  const handleCheckUpdateNow = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    setErrorMsg('');
+    try {
+      const info = await checkGithubUpdate();
+      onUpdateInfoChange(info);
+      if (info.available) {
+        onOpenUpdateModal();
+      } else {
+        setStatusMsg(`Установлена актуальная версия (v${info.currentVersion}).`);
+        setTimeout(() => setStatusMsg(''), 3500);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCheckingUpdate(false);
     }
   };
 
@@ -456,6 +496,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           >
             <Trash2 size={15} /> {clearingCache ? 'Очистка...' : 'Очистить кэш'}
           </button>
+        </div>
+      </div>
+
+      <div className="settings-section">
+        <h3>Обновления</h3>
+        <div className="setting-row">
+          <div>
+            <strong>B24 Alt v{updateInfo?.currentVersion || '0.1.0'}</strong>
+            <div className="setting-desc">
+              {updateInfo?.available
+                ? `Доступна новая версия v${updateInfo.latestVersion}!`
+                : 'Проверка релизов на GitHub (tenebrae5/b24-alt)'}
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            {updateInfo?.available && (
+              <button className="icon-btn primary" onClick={onOpenUpdateModal}>
+                <ArrowUpCircle size={15} /> Обновить до v{updateInfo.latestVersion}
+              </button>
+            )}
+            <button
+              className="icon-btn"
+              disabled={checkingUpdate}
+              onClick={() => void handleCheckUpdateNow()}
+            >
+              <RefreshCw size={14} className={checkingUpdate ? 'spin' : undefined} />{' '}
+              {checkingUpdate ? 'Проверяю...' : 'Проверить'}
+            </button>
+          </div>
         </div>
       </div>
 

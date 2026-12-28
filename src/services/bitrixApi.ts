@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AppConfig,
+  AppUpdateInfo,
   BitrixCounters,
   BitrixNotification,
   BitrixProfile,
@@ -291,6 +292,46 @@ export async function getEmployeeCardData(userId: number): Promise<EmployeeCardD
 
   employeeCardCache.set(userId, { data, ts: Date.now() });
   return data;
+}
+
+export async function updateOwnUserAvatar(
+  userId: number,
+  filename: string,
+  base64Content: string
+): Promise<void> {
+  await bitrixCall('user.update', {
+    ID: userId,
+    PERSONAL_PHOTO: [filename, base64Content],
+  });
+  imUserCache.delete(userId);
+  employeeCardCache.delete(userId);
+}
+
+export async function checkGithubUpdate(): Promise<AppUpdateInfo> {
+  if (isTauriEnv()) {
+    return invoke<AppUpdateInfo>('check_github_update');
+  }
+  return {
+    available: false,
+    currentVersion: '0.1.0',
+    latestVersion: '0.1.0',
+    releaseUrl: 'https://github.com/tenebrae5/b24-alt/releases',
+    releaseNotes: '',
+    installerUrl: null,
+    portableUrl: null,
+    isInstalledMode: false,
+    publishedAt: '',
+  };
+}
+
+export async function applyGithubUpdate(info: AppUpdateInfo): Promise<string> {
+  if (!isTauriEnv()) {
+    throw new Error('Автообновление работает только в десктоп-приложении');
+  }
+  return invoke<string>('apply_github_update', {
+    installerUrl: info.installerUrl || null,
+    portableUrl: info.portableUrl || null,
+  });
 }
 
 export async function getCounters(): Promise<BitrixCounters> {

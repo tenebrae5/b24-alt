@@ -354,3 +354,15 @@ export interface LegacyTaskComment {
 export type NavSection = 'all' | 'chats' | 'channels' | 'tasks' | 'notifications' | 'settings';
 
 export type TaskFilterMode = 'my_active' | 'created_by_me' | 'participating' | 'all_active' | 'completed';
+
+export interface AppUpdateInfo {
+  available: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseUrl: string;
+  releaseNotes: string;
+  installerUrl?: string | null;
+  portableUrl?: string | null;
+  isInstalledMode: boolean;
+  publishedAt: string;
+}

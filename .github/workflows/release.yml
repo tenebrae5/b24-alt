@@ -1,0 +1,95 @@
+name: Build & Release Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Версия релиза (например v0.1.0). Если пусто — возьмётся из package.json'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Determine release version & tag
+        id: meta
+        shell: pwsh
+        run: |
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $ver = $pkg.version
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+            $ver = $tag.TrimStart('v', 'V')
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            $tag = "${{ inputs.tag }}"
+            $ver = $tag.TrimStart('v', 'V')
+          } else {
+            $tag = "v$ver"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Building release $tag (version $ver)"
+
+      - name: Build Tauri Windows app & NSIS installer
+        run: npm run tauri build
+
+      - name: Prepare release artifacts (Installer + Portable ZIP)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+
+          # 1. Copy NSIS installer
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if ($nsis) {
+            Copy-Item $nsis.FullName "release-assets/B24-Alt_${ver}_x64-setup.exe" -Force
+          }
+
+          # 2. Pack Portable ZIP (single self-contained executable — no installation needed)
+          $exe = "src-tauri/target/release/b24-alt.exe"
+          if (Test-Path $exe) {
+            $portDir = "release-assets/portable-stage"
+            New-Item -ItemType Directory -Force $portDir | Out-Null
+            Copy-Item $exe "$portDir/B24-Alt.exe" -Force
+            Compress-Archive -Path "$portDir/*" -DestinationPath "release-assets/B24-Alt_${ver}_x64-portable.zip" -Force
+            Remove-Item $portDir -Recurse -Force
+          }
+
+          Get-ChildItem release-assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: B24 Alt ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release-assets/*.exe
+            release-assets/*.zip

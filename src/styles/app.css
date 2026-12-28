@@ -2824,6 +2824,62 @@ ul.md-list li.level-5 {
   color: var(--text-muted);
 }
 
+/* ===== Avatar Upload & Auto-Update Controls ===== */
+.avatar-upload-btn {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 2px solid var(--bg-sidebar);
+  background: var(--accent);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+
+.avatar-upload-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+  transform: scale(1.06);
+}
+
+.rail-btn.update-available {
+  color: var(--success);
+  background: var(--success-soft);
+}
+
+.rail-btn.update-available:hover {
+  background: rgba(34, 197, 94, 0.25);
+  color: var(--success);
+}
+
+.update-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--success);
+  box-shadow: 0 0 0 2px var(--bg-rail);
+  animation: pulse 1.8s infinite ease-in-out;
+}
+
+.update-modal {
+  max-width: 540px;
+}
+
+.update-version-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .wallpaper-label {
   font-size: 12px;
   font-weight: 600;

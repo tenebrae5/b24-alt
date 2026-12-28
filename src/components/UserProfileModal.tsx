@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Building2,
   Calendar,
+  Camera,
   Check,
   Clock,
   Copy,
@@ -15,16 +16,45 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { getEmployeeCardData } from '../services/bitrixApi';
+import { getEmployeeCardData, updateOwnUserAvatar } from '../services/bitrixApi';
 import { openExternalUrl } from '../services/notifier';
 import type { EmployeeCardData } from '../types/bitrix';
 import { Avatar } from './Avatar';
 
 interface UserProfileModalProps {
   userId: number;
+  myUserId?: string;
   portalOrigin: string;
   onClose: () => void;
   onOpenChat: (userId: number, name: string) => void;
+  onOwnProfileUpdated?: () => void;
+}
+
+async function prepareAvatarBase64(file: File): Promise<{ filename: string; base64: string }> {
+  const imgUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Не удалось прочитать изображение'));
+      el.src = imgUrl;
+    });
+    const maxDim = 800;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const w = Math.max(1, Math.round(img.width * scale));
+    const h = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas недоступен');
+    ctx.drawImage(img, 0, 0, w, h);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    const base64 = dataUrl.split(',')[1] || '';
+    return { filename: 'avatar.jpg', base64 };
+  } finally {
+    URL.revokeObjectURL(imgUrl);
+  }
 }
 
 function formatFullDateTime(iso?: string | false): string {
@@ -73,18 +103,24 @@ function getPresenceBadge(data: EmployeeCardData): { label: string; online: bool
 
 export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   userId,
+  myUserId,
   portalOrigin,
   onClose,
   onOpenChat,
+  onOwnProfileUpdated,
 }) => {
   const [history, setHistory] = useState<number[]>([userId]);
   const currentId = history[history.length - 1];
+  const isOwnProfile = Boolean(myUserId && Number(myUserId) === currentId);
 
   const [data, setData] = useState<EmployeeCardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [avatarBusy, setAvatarBusy] = useState(false);
+  const [avatarStatus, setAvatarStatus] = useState('');
   const [copiedField, setCopiedField] = useState<string>('');
   const [showAllPeople, setShowAllPeople] = useState(false);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setHistory([userId]);
@@ -140,6 +176,33 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
     setHistory((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev));
   };
 
+  const handleAvatarSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !isOwnProfile) return;
+    if (!file.type.startsWith('image/')) {
+      setError('Выберите файл изображения (JPG, PNG, WebP).');
+      return;
+    }
+
+    setAvatarBusy(true);
+    setError('');
+    setAvatarStatus('');
+    try {
+      const { filename, base64 } = await prepareAvatarBase64(file);
+      await updateOwnUserAvatar(currentId, filename, base64);
+      const fresh = await getEmployeeCardData(currentId);
+      setData(fresh);
+      onOwnProfileUpdated?.();
+      setAvatarStatus('Аватарка обновлена!');
+      setTimeout(() => setAvatarStatus(''), 3000);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
   const presence = data ? getPresenceBadge(data) : null;
   const visiblePeople = data
     ? showAllPeople
@@ -184,7 +247,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                     </div>
                   )}
 
-                  <div style={{ margin: '10px 0 14px' }}>
+                  <div style={{ margin: '10px 0 14px', position: 'relative' }}>
                     <Avatar
                       name={data.name}
                       url={data.avatar}
@@ -192,7 +255,33 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                       size={126}
                       portalOrigin={portalOrigin}
                     />
+                    {isOwnProfile && (
+                      <>
+                        <input
+                          ref={avatarInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          style={{ display: 'none' }}
+                          onChange={(e) => void handleAvatarSelected(e)}
+                        />
+                        <button
+                          type="button"
+                          className="avatar-upload-btn"
+                          disabled={avatarBusy}
+                          title="Сменить аватарку"
+                          onClick={() => avatarInputRef.current?.click()}
+                        >
+                          {avatarBusy ? <Loader2 size={15} className="spin" /> : <Camera size={15} />}
+                        </button>
+                      </>
+                    )}
                   </div>
+
+                  {avatarStatus && (
+                    <div style={{ fontSize: 12, color: 'var(--success)', marginBottom: 6 }}>
+                      {avatarStatus}
+                    </div>
+                  )}
 
                   <div className="profile-left-name">{data.name}</div>
                   {data.workPosition && (
@@ -200,16 +289,27 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
                   )}
 
                   <div className="profile-left-actions">
-                    <button
-                      className="send-btn"
-                      style={{ width: '100%', justifyContent: 'center' }}
-                      onClick={() => {
-                        onOpenChat(data.id, data.name);
-                        onClose();
-                      }}
-                    >
-                      <MessageCircle size={15} /> Написать в чат
-                    </button>
+                    {isOwnProfile ? (
+                      <button
+                        className="send-btn"
+                        style={{ width: '100%', justifyContent: 'center' }}
+                        disabled={avatarBusy}
+                        onClick={() => avatarInputRef.current?.click()}
+                      >
+                        <Camera size={15} /> {avatarBusy ? 'Загрузка...' : 'Сменить аватарку'}
+                      </button>
+                    ) : (
+                      <button
+                        className="send-btn"
+                        style={{ width: '100%', justifyContent: 'center' }}
+                        onClick={() => {
+                          onOpenChat(data.id, data.name);
+                          onClose();
+                        }}
+                      >
+                        <MessageCircle size={15} /> Написать в чат
+                      </button>
+                    )}
 
                     {portalOrigin && (
                       <button

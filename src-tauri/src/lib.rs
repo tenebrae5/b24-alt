@@ -631,6 +631,246 @@ async fn upload_chat_files(
     Ok(commit_resp)
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub available: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub release_url: String,
+    pub release_notes: String,
+    pub installer_url: Option<String>,
+    pub portable_url: Option<String>,
+    pub is_installed_mode: bool,
+    pub published_at: String,
+}
+
+fn parse_semver_tuple(raw: &str) -> (u64, u64, u64) {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn is_installed_app() -> bool {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("uninstall.exe").exists();
+        }
+    }
+    false
+}
+
+#[tauri::command]
+async fn check_github_update(state: State<'_, AppState>) -> Result<UpdateInfo, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let repo_api = "https://api.github.com/repos/tenebrae5/b24-alt/releases/latest";
+
+    let resp = state
+        .http
+        .get(repo_api)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось проверить обновления: {e}"))?;
+
+    if resp.status().as_u16() == 404 {
+        return Ok(UpdateInfo {
+            available: false,
+            current_version: current_version.clone(),
+            latest_version: current_version,
+            release_url: "https://github.com/tenebrae5/b24-alt/releases".to_string(),
+            release_notes: String::new(),
+            installer_url: None,
+            portable_url: None,
+            is_installed_mode: is_installed_app(),
+            published_at: String::new(),
+        });
+    }
+
+    if !resp.status().is_success() {
+        return Err(format!("GitHub API вернул HTTP {}", resp.status().as_u16()));
+    }
+
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Ошибка ответа GitHub API: {e}"))?;
+
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&current_version)
+        .to_string();
+    let latest_clean = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    let available = parse_semver_tuple(&latest_clean) > parse_semver_tuple(&current_version);
+
+    let release_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/tenebrae5/b24-alt/releases")
+        .to_string();
+    let release_notes = json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let published_at = json
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut installer_url: Option<String> = None;
+    let mut portable_url: Option<String> = None;
+
+    if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
+        for asset in assets {
+            let name = asset
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let dl = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if name.ends_with("-setup.exe") || name.ends_with(".msi") {
+                installer_url = dl;
+            } else if name.contains("portable") && name.ends_with(".zip") {
+                portable_url = dl;
+            }
+        }
+    }
+
+    Ok(UpdateInfo {
+        available,
+        current_version,
+        latest_version: latest_clean,
+        release_url,
+        release_notes,
+        installer_url,
+        portable_url,
+        is_installed_mode: is_installed_app(),
+        published_at,
+    })
+}
+
+#[tauri::command]
+async fn apply_github_update(
+    installer_url: Option<String>,
+    portable_url: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let installed = is_installed_app();
+    let temp_dir = std::env::temp_dir().join("b24-alt-updater");
+    fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Не удалось создать временную папку: {e}"))?;
+
+    // Mode 1: Installed app (or fallback when only installer exists) -> download & run NSIS setup
+    if (installed && installer_url.is_some()) || (portable_url.is_none() && installer_url.is_some()) {
+        let url = installer_url.unwrap();
+        let bytes = state
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка скачивания установщика: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("Ошибка HTTP при скачивании: {e}"))?
+            .bytes()
+            .await
+            .map_err(|e| format!("Ошибка чтения установщика: {e}"))?;
+
+        let setup_path = temp_dir.join("b24-alt-setup.exe");
+        fs::write(&setup_path, &bytes)
+            .map_err(|e| format!("Не удалось сохранить установщик: {e}"))?;
+
+        std::process::Command::new(&setup_path)
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+
+        app.exit(0);
+        return Ok("installer_launched".to_string());
+    }
+
+    // Mode 2: Portable EXE -> download ZIP, swap exe via detached PowerShell script, and relaunch
+    if let Some(url) = portable_url {
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("Не удалось определить путь к приложению: {e}"))?;
+        let pid = std::process::id();
+
+        let bytes = state
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка скачивания архива обновления: {e}"))?
+            .error_for_status()
+            .map_err(|e| format!("Ошибка HTTP при скачивании архива: {e}"))?
+            .bytes()
+            .await
+            .map_err(|e| format!("Ошибка чтения архива: {e}"))?;
+
+        let zip_path = temp_dir.join("b24-alt-portable.zip");
+        let extract_dir = temp_dir.join("extracted");
+        let _ = fs::remove_dir_all(&extract_dir);
+        fs::write(&zip_path, &bytes).map_err(|e| format!("Не удалось сохранить архив: {e}"))?;
+
+        let script_path = temp_dir.join("apply-update.ps1");
+        let ps_script = format!(
+            r#"$ErrorActionPreference = 'SilentlyContinue'
+$pidToWait = {pid}
+while (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{
+    Start-Sleep -Milliseconds 300
+}}
+Expand-Archive -Path '{zip}' -DestinationPath '{extract}' -Force
+$newExe = Get-ChildItem -Path '{extract}' -Filter '*.exe' -Recurse | Select-Object -First 1
+if ($newExe) {{
+    Copy-Item -Path $newExe.FullName -Destination '{target}' -Force
+    Start-Process -FilePath '{target}'
+}}
+Remove-Item -Path '{zip}' -Force
+Remove-Item -Path '{extract}' -Recurse -Force
+"#,
+            pid = pid,
+            zip = zip_path.to_string_lossy().replace('\'', "''"),
+            extract = extract_dir.to_string_lossy().replace('\'', "''"),
+            target = current_exe.to_string_lossy().replace('\'', "''"),
+        );
+
+        fs::write(&script_path, ps_script)
+            .map_err(|e| format!("Не удалось создать скрипт обновления: {e}"))?;
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    &script_path.to_string_lossy(),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить скрипт обновления: {e}"))?;
+        }
+
+        app.exit(0);
+        return Ok("portable_updating".to_string());
+    }
+
+    Err("В релизе на GitHub не найдены файлы для Windows (.exe или portable .zip)".to_string())
+}
+
 #[tauri::command]
 fn update_tray_tooltip(unread_total: u64, app: AppHandle) -> Result<(), String> {
     if let Some(tray) = app.tray_by_id("main-tray") {
@@ -754,6 +994,8 @@ pub fn run() {
             load_custom_wallpaper,
             clear_custom_wallpaper,
             upload_chat_files,
+            check_github_update,
+            apply_github_update,
             update_tray_tooltip,
             focus_main_window
         ])

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpCircle,
   Bell,
   CheckCheck,
   CheckSquare,
@@ -23,8 +24,10 @@ import { SettingsView } from './components/SettingsView';
 import { SetupScreen } from './components/SetupScreen';
 import { getTaskStatusInfo, isTaskOverdue, TaskWorkspace } from './components/TaskWorkspace';
 import { ThreadDrawer } from './components/ThreadDrawer';
+import { UpdateModal } from './components/UpdateModal';
 import { UserProfileModal } from './components/UserProfileModal';
 import {
+  checkGithubUpdate,
   extractPortalOrigin,
   getDialogMessages,
   getProfile,
@@ -44,6 +47,7 @@ import { cacheGet, cacheSet } from './services/localCache';
 import { dispatchDesktopNotification, ensureNotificationPermission } from './services/notifier';
 import type {
   AppConfig,
+  AppUpdateInfo,
   BitrixCounters,
   BitrixProfile,
   BitrixTask,
@@ -155,6 +159,8 @@ export const App: React.FC = () => {
   const [selectedTask, setSelectedTask] = useState<BitrixTask | null>(null);
   const [activeThread, setActiveThread] = useState<ActiveThreadTarget | null>(null);
   const [profileModalUserId, setProfileModalUserId] = useState<number | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -187,6 +193,27 @@ export const App: React.FC = () => {
     void loadCustomWallpaper().then((url) => {
       if (url) setCustomWallpaperUrl(url);
     });
+  }, []);
+
+  // Periodic background check for new GitHub Releases (3s after launch, then every 30 min)
+  useEffect(() => {
+    let cancelled = false;
+    const runCheck = () => {
+      void checkGithubUpdate()
+        .then((info) => {
+          if (!cancelled) setUpdateInfo(info);
+        })
+        .catch(() => {
+          // silent if offline or rate-limited
+        });
+    };
+    const startTimer = window.setTimeout(runCheck, 3000);
+    const interval = window.setInterval(runCheck, 30 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(startTimer);
+      window.clearInterval(interval);
+    };
   }, []);
 
   // Apply theme, chat wallpaper & glassmorphism CSS variables to <html>
@@ -741,6 +768,17 @@ export const App: React.FC = () => {
 
         <div className="rail-spacer" />
 
+        {updateInfo?.available && (
+          <button
+            className="rail-btn update-available"
+            title={`Доступно обновление v${updateInfo.latestVersion} — нажмите для установки`}
+            onClick={() => setUpdateModalOpen(true)}
+          >
+            <ArrowUpCircle size={20} />
+            <span className="update-dot" />
+          </button>
+        )}
+
         <div
           className={`sync-dot${syncState === 'syncing' ? ' syncing' : syncState === 'error' ? ' error' : ''}`}
           title={
@@ -800,6 +838,9 @@ export const App: React.FC = () => {
           profile={profile}
           portalOrigin={portalOrigin}
           customWallpaperUrl={customWallpaperUrl}
+          updateInfo={updateInfo}
+          onUpdateInfoChange={setUpdateInfo}
+          onOpenUpdateModal={() => setUpdateModalOpen(true)}
           onCustomWallpaperChange={setCustomWallpaperUrl}
           onConfigChange={setConfig}
           onDisconnect={() => {
@@ -1121,10 +1162,21 @@ export const App: React.FC = () => {
       {profileModalUserId !== null && (
         <UserProfileModal
           userId={profileModalUserId}
+          myUserId={profile.ID}
           portalOrigin={portalOrigin}
           onClose={() => setProfileModalUserId(null)}
           onOpenChat={(uid, name) => handleNavigateInternal(String(uid), undefined, name)}
+          onOwnProfileUpdated={() => {
+            void getProfile().then((fresh) => {
+              setProfile(fresh);
+              void cacheSet('profile', fresh);
+            });
+          }}
         />
+      )}
+
+      {updateModalOpen && updateInfo && (
+        <UpdateModal info={updateInfo} onClose={() => setUpdateModalOpen(false)} />
       )}
     </div>
   );
