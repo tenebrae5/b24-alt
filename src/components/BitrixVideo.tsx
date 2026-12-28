@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, Film, Loader2, Maximize2, Play, X } from 'lucide-react';
-import { getBitrixFileDownloadUrl } from '../services/bitrixApi';
+import { getBitrixFileDownloadUrl, getCachedDownloadUrlSync } from '../services/bitrixApi';
 import { formatFileSize } from '../services/bbcode';
 import { openExternalUrl } from '../services/notifier';
 import type { ChatFile } from '../types/bitrix';
@@ -24,14 +24,16 @@ export const BitrixVideo: React.FC<BitrixVideoProps> = ({
   onExpand,
   onPlayingChange,
 }) => {
-  const [videoUrl, setVideoUrl] = useState<string>('');
+  const [videoUrl, setVideoUrl] = useState<string>(() => getCachedDownloadUrlSync(file.id) || '');
   const [failed, setFailed] = useState(false);
-  const [visible, setVisible] = useState(false);
+  const [visible, setVisible] = useState<boolean>(() => Boolean(getCachedDownloadUrlSync(file.id)));
   const [playing, setPlaying] = useState(false);
+  const [naturalDims, setNaturalDims] = useState<{ w: number; h: number } | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
+    if (videoUrl) return;
     const el = containerRef.current;
     if (!el || typeof IntersectionObserver === 'undefined') {
       setVisible(true);
@@ -48,10 +50,10 @@ export const BitrixVideo: React.FC<BitrixVideoProps> = ({
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [videoUrl]);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || videoUrl) return;
     let cancelled = false;
     setFailed(false);
     getBitrixFileDownloadUrl(file.id)
@@ -64,18 +66,23 @@ export const BitrixVideo: React.FC<BitrixVideoProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [visible, file.id]);
+  }, [visible, file.id, videoUrl]);
 
-  // Compute aspect-preserving placeholder dimensions
-  let skeletonW = 380;
-  let skeletonH = 220;
-  if (file.image && file.image.width > 0 && file.image.height > 0) {
-    const maxW = 500;
-    const maxH = 480;
-    const scale = Math.min(maxW / file.image.width, maxH / file.image.height, 1);
-    skeletonW = Math.max(180, Math.round(file.image.width * scale));
-    skeletonH = Math.max(120, Math.round(file.image.height * scale));
+  // Compute exact fitted bounds (max 560x500) to avoid layout jump and bubble over-stretching
+  const rawW =
+    file.image && file.image.width > 0 ? file.image.width : naturalDims?.w || 0;
+  const rawH =
+    file.image && file.image.height > 0 ? file.image.height : naturalDims?.h || 0;
+
+  let fittedW: number | undefined;
+  let fittedH: number | undefined;
+  if (rawW > 0 && rawH > 0) {
+    const scale = Math.min(560 / rawW, 500 / rawH, 1);
+    fittedW = Math.round(rawW * scale);
+    fittedH = Math.round(rawH * scale);
   }
+  const skeletonW = fittedW ? Math.max(180, fittedW) : 380;
+  const skeletonH = fittedH ? Math.max(120, fittedH) : 220;
 
   const handleStartPlay = () => {
     setPlaying(true);
@@ -121,7 +128,15 @@ export const BitrixVideo: React.FC<BitrixVideoProps> = ({
     <div
       ref={containerRef}
       className={`bitrix-video-box${file.isVideoNote ? ' video-note' : ''}`}
-      style={videoUrl ? undefined : { width: skeletonW, height: skeletonH }}
+      style={
+        file.isVideoNote
+          ? undefined
+          : videoUrl
+            ? fittedW
+              ? { width: fittedW, maxWidth: '100%' }
+              : undefined
+            : { width: skeletonW, height: skeletonH, maxWidth: '100%' }
+      }
     >
       {videoUrl ? (
         <>
@@ -132,6 +147,13 @@ export const BitrixVideo: React.FC<BitrixVideoProps> = ({
             preload="metadata"
             controls={playing}
             playsInline
+            onLoadedMetadata={(e) => {
+              if (!rawW || !rawH) {
+                const vw = e.currentTarget.videoWidth;
+                const vh = e.currentTarget.videoHeight;
+                if (vw > 0 && vh > 0) setNaturalDims({ w: vw, h: vh });
+              }
+            }}
             onPlay={() => {
               setPlaying(true);
               onPlayingChange?.(true);

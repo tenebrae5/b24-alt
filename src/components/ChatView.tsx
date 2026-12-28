@@ -1,15 +1,17 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  Check,
   CheckCheck,
+  Copy,
   ExternalLink,
+  Eye,
   FileText,
   Loader2,
   MessageSquare,
-  Paperclip,
   Pencil,
+  Quote,
   RefreshCw,
   Reply,
-  Send,
   SmilePlus,
   Trash2,
   X,
@@ -23,16 +25,25 @@ import {
   getCommentInfoForMessages,
   getDialogMessages,
   getImUser,
+  getMessageViewers,
   markDialogRead,
   openOrCreateCommentChat,
   resolveBitrixUrl,
   sendChatFiles,
   sendMessage,
   updateMessage,
+  type MessageViewerItem,
+  type OutgoingChatFile,
 } from '../services/bitrixApi';
 import { formatFileSize, formatListDate, formatMessageTime, stripBbCode } from '../services/bbcode';
+import {
+  getChatSnapshotSync,
+  setChatSnapshotSync,
+  type ChatSnapshot,
+} from '../services/chatMemoryStore';
 import { cacheGet, cacheSet } from '../services/localCache';
 import { openExternalUrl } from '../services/notifier';
+import { useSmoothWheelScroll } from '../hooks/useSmoothWheelScroll';
 import { getReactionEmoji, QUICK_REACTIONS } from '../services/reactions';
 import type {
   BitrixCounters,
@@ -47,6 +58,7 @@ import { AttachCard } from './AttachCard';
 import { Avatar } from './Avatar';
 import { BitrixImage, ImageLightbox } from './BitrixImage';
 import { BitrixVideo, VideoLightbox } from './BitrixVideo';
+import { ChatComposer } from './ChatComposer';
 import { MessageText } from './MessageText';
 
 export interface ActiveThreadTarget {
@@ -126,33 +138,6 @@ function findThreadUnread(counters: BitrixCounters | undefined, commentChatId: n
   return 0;
 }
 
-interface StagedAttachment {
-  localId: string;
-  file: File;
-  name: string;
-  size: number;
-  mime: string;
-  isImage: boolean;
-  previewUrl?: string;
-}
-
-function makeClipboardFilename(mime: string): string {
-  const extMap: Record<string, string> = {
-    'image/png': 'png',
-    'image/jpeg': 'jpg',
-    'image/webp': 'webp',
-    'image/gif': 'gif',
-    'image/bmp': 'bmp',
-  };
-  const ext = extMap[mime.toLowerCase()] || 'png';
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(
-    now.getHours()
-  )}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
-  return `screenshot_${stamp}.${ext}`;
-}
-
 function formatPeerOnlineStatus(user?: ChatUser | null): { text: string; isOnline: boolean } | null {
   if (!user) return null;
   if (user.absent) return { text: 'Отсутствует', isOnline: false };
@@ -173,6 +158,43 @@ function formatPeerOnlineStatus(user?: ChatUser | null): { text: string; isOnlin
     return { text: 'Онлайн', isOnline: true };
   }
   return null;
+}
+
+function formatQuoteTimestamp(isoDate: string): string {
+  const d = new Date(isoDate);
+  if (Number.isNaN(d.getTime())) return '';
+  const datePart = d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' });
+  const timePart = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+  return `${datePart}, ${timePart}`;
+}
+
+function buildBitrixQuoteBlock(
+  authorName: string,
+  isoDate: string,
+  dialogId: string,
+  messageId: number,
+  quotedText: string
+): string {
+  const ts = formatQuoteTimestamp(isoDate);
+  const header = `${authorName}${ts ? ` [${ts}]` : ''} #${dialogId}/${messageId}`;
+  return `------------------------------------------------------\n${header}\n${quotedText.trim()}\n------------------------------------------------------\n`;
+}
+
+interface CachedV2Meta {
+  reactions: Record<number, MessageReactions>;
+  commentInfo: Record<number, CommentThreadInfo>;
+  additionalMessages: Record<number, ChatMessage>;
+  replyIdByMessage: Record<number, number>;
+  forwardByMessage: Record<number, { userId?: number }>;
+  viewedByOthersByMessage: Record<number, boolean>;
+}
+
+function extractNumericChatId(dialogId: string): number {
+  if (dialogId.startsWith('chat')) {
+    const n = Number(dialogId.slice(4));
+    return !Number.isNaN(n) && n > 0 ? n : 0;
+  }
+  return 0;
 }
 
 export const ChatView: React.FC<ChatViewProps> = ({
@@ -197,24 +219,58 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onMarkedRead,
   onMessageSent,
 }) => {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [users, setUsers] = useState<Record<number, ChatUser>>({});
-  const [files, setFiles] = useState<Record<number, ChatFile>>({});
-  const [commentThreads, setCommentThreads] = useState<Record<number, CommentThreadInfo>>({});
-  const [reactionsMap, setReactionsMap] = useState<Record<number, MessageReactions>>({});
+  const initialSnap = getChatSnapshotSync(dialogId);
+
+  const [messages, setMessages] = useState<ChatMessage[]>(() => initialSnap?.messages || []);
+  const [users, setUsers] = useState<Record<number, ChatUser>>(() => initialSnap?.users || {});
+  const [files, setFiles] = useState<Record<number, ChatFile>>(() => initialSnap?.files || {});
+  const [commentThreads, setCommentThreads] = useState<Record<number, CommentThreadInfo>>(
+    () => (supportsThreads ? initialSnap?.commentInfo || {} : {})
+  );
+  const [reactionsMap, setReactionsMap] = useState<Record<number, MessageReactions>>(
+    () => initialSnap?.reactions || {}
+  );
+  const [additionalMessages, setAdditionalMessages] = useState<Record<number, ChatMessage>>(
+    () => initialSnap?.additionalMessages || {}
+  );
+  const [replyIdByMessage, setReplyIdByMessage] = useState<Record<number, number>>(
+    () => initialSnap?.replyIdByMessage || {}
+  );
+  const [forwardByMessage, setForwardByMessage] = useState<Record<number, { userId?: number }>>(
+    () => initialSnap?.forwardByMessage || {}
+  );
+  const [viewedByOthers, setViewedByOthers] = useState<Record<number, boolean>>(
+    () => initialSnap?.viewedByOthersByMessage || {}
+  );
+  const [viewersModal, setViewersModal] = useState<{
+    messageId: number;
+    loading: boolean;
+    viewers: MessageViewerItem[];
+    error?: string;
+  } | null>(null);
   const [pickerMsgId, setPickerMsgId] = useState<number | null>(null);
-  const [chatIdNum, setChatIdNum] = useState<number>(0);
-  const [loading, setLoading] = useState(true);
+  const [chatIdNum, setChatIdNum] = useState<number>(
+    () => initialSnap?.chatId || extractNumericChatId(dialogId)
+  );
+  const [loading, setLoading] = useState<boolean>(() => !(initialSnap && initialSnap.messages.length > 0));
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [hasMoreOlder, setHasMoreOlder] = useState(true);
+  const [hasMoreOlder, setHasMoreOlder] = useState<boolean>(
+    () => initialSnap?.hasMoreOlder ?? true
+  );
   const [error, setError] = useState('');
 
-  const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [replyTarget, setReplyTarget] = useState<{ author: string; text: string } | null>(null);
   const [editTarget, setEditTarget] = useState<ChatMessage | null>(null);
-  const [stagedFiles, setStagedFiles] = useState<StagedAttachment[]>([]);
-  const [dragOver, setDragOver] = useState(false);
+  const [quoteInsert, setQuoteInsert] = useState<{ seq: number; text: string } | null>(null);
+  const [msgContextMenu, setMsgContextMenu] = useState<{
+    x: number;
+    y: number;
+    msg: ChatMessage;
+    authorName: string;
+    isOwn: boolean;
+    selectedText: string;
+  } | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ file: ChatFile; dataUrl: string } | null>(null);
   const [lightboxVideo, setLightboxVideo] = useState<{ file: ChatFile; videoUrl: string } | null>(null);
   const [playingVideoMsgIds, setPlayingVideoMsgIds] = useState<Record<number, boolean>>({});
@@ -222,9 +278,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [peerUser, setPeerUser] = useState<ChatUser | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const filePickerRef = useRef<HTMLInputElement | null>(null);
+  const innerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+
+  useSmoothWheelScroll(scrollRef, {
+    resetKey: dialogId,
+    onWheelDirection: (dy) => {
+      if (dy < 0) {
+        stickToBottomRef.current = false;
+      }
+    },
+  });
+  const lastScrollTopRef = useRef(0);
+  const lastScrollHeightRef = useRef(0);
+  const isProgrammaticScrollRef = useRef(false);
   const lastReadIdRef = useRef<number>(0);
   const lastMessageIdRef = useRef<number>(0);
   const onMarkedReadRef = useRef(onMarkedRead);
@@ -236,17 +303,34 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const scrollToBottom = useCallback((smooth = false) => {
     const el = scrollRef.current;
     if (!el) return;
+    isProgrammaticScrollRef.current = true;
     el.scrollTo({
       top: el.scrollHeight,
       behavior: smooth ? 'smooth' : 'auto',
+    });
+    lastScrollTopRef.current = el.scrollTop;
+    lastScrollHeightRef.current = el.scrollHeight;
+    requestAnimationFrame(() => {
+      isProgrammaticScrollRef.current = false;
     });
   }, []);
 
   const handleScroll = () => {
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el || isProgrammaticScrollRef.current) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distance < 120;
+    // Ignore scroll events caused purely by content height growing (e.g. an image finishing decode)
+    const heightGrew = el.scrollHeight > lastScrollHeightRef.current + 2;
+    const movedUp = el.scrollTop < lastScrollTopRef.current - 2;
+
+    if (movedUp && distance > 80) {
+      stickToBottomRef.current = false;
+    } else if (!heightGrew) {
+      stickToBottomRef.current = distance < 100;
+    }
+
+    lastScrollTopRef.current = el.scrollTop;
+    lastScrollHeightRef.current = el.scrollHeight;
   };
 
   const fetchLatest = useCallback(
@@ -254,43 +338,119 @@ export const ChatView: React.FC<ChatViewProps> = ({
       if (!dialogId) return;
       if (!silent) setError('');
       try {
-        const data = await getDialogMessages(dialogId, { limit: 40 });
+        const knownChatId = extractNumericChatId(dialogId);
+
+        // Fetch v1 messages and v2 metadata (reactions, replies, comment threads, read ticks)
+        // in parallel when chatId is already known, and commit ALL state together in one frame!
+        let data: DialogMessagesPayload;
+        let v2: Awaited<ReturnType<typeof getChatReactionsV2>> | null = null;
+
+        if (knownChatId > 0) {
+          const [v1Res, v2Res] = await Promise.all([
+            getDialogMessages(dialogId, { limit: 40 }),
+            getChatReactionsV2(knownChatId, { limit: 40 }),
+          ]);
+          data = v1Res;
+          v2 = v2Res;
+        } else {
+          data = await getDialogMessages(dialogId, { limit: 40 });
+          if (data.chatId > 0) {
+            v2 = await getChatReactionsV2(data.chatId, { limit: 40 });
+          }
+        }
+
+        // Resolve fallback comment threads only if v2 didn't return any
+        let resolvedCommentInfo: Record<number, CommentThreadInfo> = v2?.commentInfo || {};
+        if (
+          supportsThreads &&
+          Object.keys(resolvedCommentInfo).length === 0 &&
+          data.messages.length > 0
+        ) {
+          const ids = data.messages.map((m) => m.id).filter((id) => id > 0);
+          if (ids.length > 0) {
+            resolvedCommentInfo = await getCommentInfoForMessages(ids);
+          }
+        }
+
+        const mergedUsers = { ...data.users, ...(v2?.users || {}) };
+        const nextHasMore = data.messages.length >= 40;
+
+        // Update L1 synchronous RAM cache immediately
+        const prevSnap = getChatSnapshotSync(dialogId);
+        const snap: ChatSnapshot = {
+          chatId: data.chatId || prevSnap?.chatId || knownChatId,
+          messages: data.messages,
+          users: { ...(prevSnap?.users || {}), ...mergedUsers },
+          files: { ...(prevSnap?.files || {}), ...data.files },
+          reactions: { ...(prevSnap?.reactions || {}), ...(v2?.reactions || {}) },
+          commentInfo: { ...(prevSnap?.commentInfo || {}), ...resolvedCommentInfo },
+          additionalMessages: {
+            ...(prevSnap?.additionalMessages || {}),
+            ...(v2?.additionalMessages || {}),
+          },
+          replyIdByMessage: {
+            ...(prevSnap?.replyIdByMessage || {}),
+            ...(v2?.replyIdByMessage || {}),
+          },
+          forwardByMessage: {
+            ...(prevSnap?.forwardByMessage || {}),
+            ...(v2?.forwardByMessage || {}),
+          },
+          viewedByOthersByMessage: {
+            ...(prevSnap?.viewedByOthersByMessage || {}),
+            ...(v2?.viewedByOthersByMessage || {}),
+          },
+          hasMoreOlder: nextHasMore,
+          updatedAt: Date.now(),
+        };
+        setChatSnapshotSync(dialogId, snap);
+
+        // Single atomic React 19 state batch — zero secondary layout shift!
         setMessages((prev) => {
-          // Keep optimistic pending messages not yet confirmed
           const pending = prev.filter((m) => m.pending);
           return [...data.messages, ...pending];
         });
-        setUsers((prev) => ({ ...prev, ...data.users }));
+        setUsers((prev) => ({ ...prev, ...mergedUsers }));
         setFiles((prev) => ({ ...prev, ...data.files }));
-        setHasMoreOlder(data.messages.length >= 40);
+        setHasMoreOlder(nextHasMore);
         setLoading(false);
-        if (data.chatId > 0) setChatIdNum(data.chatId);
+        if (snap.chatId > 0) setChatIdNum(snap.chatId);
 
-        void cacheSet<DialogMessagesPayload>(`msgs:${dialogId}`, data);
-
-        // Fetch reactions + usersShort + commentInfo via v2 API
-        if (data.chatId > 0) {
-          const v2 = await getChatReactionsV2(data.chatId, { limit: 40 });
-          if (Object.keys(v2.users).length > 0) {
-            setUsers((prev) => ({ ...prev, ...v2.users }));
-          }
+        if (v2) {
           if (Object.keys(v2.reactions).length > 0) {
-            setReactionsMap((prev) => ({ ...prev, ...v2.reactions }));
-            void cacheSet<Record<number, MessageReactions>>(`reactions:${dialogId}`, v2.reactions);
+            setReactionsMap((prev) => ({ ...prev, ...v2!.reactions }));
           }
-          if (supportsThreads && Object.keys(v2.commentInfo).length > 0) {
-            setCommentThreads((prev) => ({ ...prev, ...v2.commentInfo }));
-            void cacheSet<Record<number, CommentThreadInfo>>(`threads:${dialogId}`, v2.commentInfo);
-          } else if (supportsThreads && data.messages.length > 0) {
-            const ids = data.messages.map((m) => m.id).filter((id) => id > 0);
-            if (ids.length > 0) {
-              const threadMap = await getCommentInfoForMessages(ids);
-              if (Object.keys(threadMap).length > 0) {
-                setCommentThreads((prev) => ({ ...prev, ...threadMap }));
-                void cacheSet<Record<number, CommentThreadInfo>>(`threads:${dialogId}`, threadMap);
-              }
-            }
+          if (Object.keys(v2.additionalMessages).length > 0) {
+            setAdditionalMessages((prev) => ({ ...prev, ...v2!.additionalMessages }));
           }
+          if (Object.keys(v2.replyIdByMessage).length > 0) {
+            setReplyIdByMessage((prev) => ({ ...prev, ...v2!.replyIdByMessage }));
+          }
+          if (Object.keys(v2.forwardByMessage).length > 0) {
+            setForwardByMessage((prev) => ({ ...prev, ...v2!.forwardByMessage }));
+          }
+          if (Object.keys(v2.viewedByOthersByMessage).length > 0) {
+            setViewedByOthers((prev) => ({ ...prev, ...v2!.viewedByOthersByMessage }));
+          }
+        }
+        if (supportsThreads && Object.keys(resolvedCommentInfo).length > 0) {
+          setCommentThreads((prev) => ({ ...prev, ...resolvedCommentInfo }));
+        }
+
+        // Persist L2 IndexedDB cache for instant startup after app restart
+        void cacheSet<DialogMessagesPayload>(`msgs:${dialogId}`, {
+          ...data,
+          users: mergedUsers,
+        });
+        if (v2) {
+          void cacheSet<CachedV2Meta>(`v2meta:${dialogId}`, {
+            reactions: snap.reactions,
+            commentInfo: snap.commentInfo,
+            additionalMessages: snap.additionalMessages,
+            replyIdByMessage: snap.replyIdByMessage,
+            forwardByMessage: snap.forwardByMessage,
+            viewedByOthersByMessage: snap.viewedByOthersByMessage,
+          });
         }
 
         // Auto mark as read if latest message changed
@@ -312,48 +472,125 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const fetchLatestRef = useRef(fetchLatest);
   fetchLatestRef.current = fetchLatest;
 
-  // Instant load from local IndexedDB cache ONLY when switching dialogId
+  // Position scroll at bottom BEFORE first browser paint when opening a RAM-cached chat
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el && messages.length > 0) {
+      isProgrammaticScrollRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+      lastScrollHeightRef.current = el.scrollHeight;
+      lastMessageIdRef.current = messages[messages.length - 1].id;
+      requestAnimationFrame(() => {
+        isProgrammaticScrollRef.current = false;
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dialogId]);
+
+  // Keep viewport locked to the bottom whenever media/images finish decoding while pinned to bottom
+  useEffect(() => {
+    const inner = innerRef.current;
+    if (!inner || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (!stickToBottomRef.current || loadingOlder) return;
+      const el = scrollRef.current;
+      if (!el) return;
+      isProgrammaticScrollRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+      lastScrollHeightRef.current = el.scrollHeight;
+      requestAnimationFrame(() => {
+        isProgrammaticScrollRef.current = false;
+      });
+    });
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, [loadingOlder]);
+
+  // Hydrate from L1 RAM -> L2 IndexedDB -> quiet background sync
   useEffect(() => {
     let cancelled = false;
     setError('');
     setReplyTarget(null);
     setEditTarget(null);
     setPickerMsgId(null);
-    setStagedFiles((prev) => {
-      for (const f of prev) {
-        if (f.previewUrl) URL.revokeObjectURL(f.previewUrl);
-      }
-      return [];
-    });
-    setCommentThreads({});
-    setReactionsMap({});
+    setViewersModal(null);
     stickToBottomRef.current = true;
     lastReadIdRef.current = 0;
+
+    const memSnap = getChatSnapshotSync(dialogId);
+    if (memSnap && memSnap.messages.length > 0) {
+      // Already rendered synchronously on frame 0 from RAM!
+      lastMessageIdRef.current = memSnap.messages[memSnap.messages.length - 1].id;
+      setMessages(memSnap.messages);
+      setUsers(memSnap.users);
+      setFiles(memSnap.files);
+      setCommentThreads(supportsThreads ? memSnap.commentInfo : {});
+      setReactionsMap(memSnap.reactions);
+      setAdditionalMessages(memSnap.additionalMessages);
+      setReplyIdByMessage(memSnap.replyIdByMessage);
+      setForwardByMessage(memSnap.forwardByMessage);
+      setViewedByOthers(memSnap.viewedByOthersByMessage);
+      setHasMoreOlder(memSnap.hasMoreOlder);
+      setChatIdNum(memSnap.chatId);
+      setLoading(false);
+
+      // Quietly refresh from server in background without touching scroll unless new messages arrive
+      void fetchLatestRef.current(true);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Not in RAM yet: try L2 IndexedDB first, then sync with server
     lastMessageIdRef.current = 0;
+    setCommentThreads({});
+    setReactionsMap({});
+    setAdditionalMessages({});
+    setReplyIdByMessage({});
+    setForwardByMessage({});
+    setViewedByOthers({});
 
     (async () => {
-      const [cached, cachedThreads, cachedReactions] = await Promise.all([
+      const [cached, cachedMeta] = await Promise.all([
         cacheGet<DialogMessagesPayload>(`msgs:${dialogId}`),
-        supportsThreads ? cacheGet<Record<number, CommentThreadInfo>>(`threads:${dialogId}`) : Promise.resolve(null),
-        cacheGet<Record<number, MessageReactions>>(`reactions:${dialogId}`),
+        cacheGet<CachedV2Meta>(`v2meta:${dialogId}`),
       ]);
-      if (!cancelled && cachedThreads) {
-        setCommentThreads(cachedThreads);
-      }
-      if (!cancelled && cachedReactions) {
-        setReactionsMap(cachedReactions);
-      }
       if (!cancelled && cached && cached.messages.length > 0) {
-        setMessages(cached.messages);
-        setUsers(cached.users || {});
-        setFiles(cached.files || {});
+        const snap: ChatSnapshot = {
+          chatId: cached.chatId || extractNumericChatId(dialogId),
+          messages: cached.messages,
+          users: cached.users || {},
+          files: cached.files || {},
+          reactions: cachedMeta?.reactions || {},
+          commentInfo: cachedMeta?.commentInfo || {},
+          additionalMessages: cachedMeta?.additionalMessages || {},
+          replyIdByMessage: cachedMeta?.replyIdByMessage || {},
+          forwardByMessage: cachedMeta?.forwardByMessage || {},
+          viewedByOthersByMessage: cachedMeta?.viewedByOthersByMessage || {},
+          hasMoreOlder: cached.messages.length >= 40,
+          updatedAt: Date.now(),
+        };
+        setChatSnapshotSync(dialogId, snap);
+        lastMessageIdRef.current = snap.messages[snap.messages.length - 1].id;
+        setMessages(snap.messages);
+        setUsers(snap.users);
+        setFiles(snap.files);
+        if (supportsThreads) setCommentThreads(snap.commentInfo);
+        setReactionsMap(snap.reactions);
+        setAdditionalMessages(snap.additionalMessages);
+        setReplyIdByMessage(snap.replyIdByMessage);
+        setForwardByMessage(snap.forwardByMessage);
+        setViewedByOthers(snap.viewedByOthersByMessage);
+        setHasMoreOlder(snap.hasMoreOlder);
+        setChatIdNum(snap.chatId);
         setLoading(false);
         requestAnimationFrame(() => scrollToBottom(false));
+        void fetchLatestRef.current(true);
       } else if (!cancelled) {
         setMessages([]);
         setLoading(true);
-      }
-      if (!cancelled) {
         await fetchLatestRef.current(false);
         requestAnimationFrame(() => scrollToBottom(false));
       }
@@ -399,75 +636,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
       cancelled = true;
     };
   }, [dialogId, isPersonalDialog]);
-
-  // Auto-resize composer textarea vertically for both new messages and editing existing messages
-  useLayoutEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    const maxHeight = 220;
-    const nextHeight = Math.min(maxHeight, Math.max(40, el.scrollHeight));
-    el.style.height = `${nextHeight}px`;
-    el.style.overflowY = el.scrollHeight > maxHeight ? 'auto' : 'hidden';
-  }, [draft, editTarget]);
-
-  const stageIncomingFiles = useCallback((incoming: File[], fromClipboard = false) => {
-    if (!incoming.length) return;
-    const added: StagedAttachment[] = [];
-    for (const file of incoming) {
-      if (file.size > 50 * 1024 * 1024) {
-        setError(`Файл «${file.name}» больше 50 МБ.`);
-        continue;
-      }
-      const mime = file.type || 'application/octet-stream';
-      const isImage = mime.startsWith('image/');
-      const hasGenericName = !file.name || file.name === 'image.png' || file.name === 'blob';
-      const name = fromClipboard && isImage && hasGenericName ? makeClipboardFilename(mime) : file.name || makeClipboardFilename(mime);
-      added.push({
-        localId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-        file,
-        name,
-        size: file.size,
-        mime,
-        isImage,
-        previewUrl: isImage ? URL.createObjectURL(file) : undefined,
-      });
-    }
-    if (added.length > 0) {
-      setError('');
-      setStagedFiles((prev) => [...prev, ...added]);
-    }
-  }, []);
-
-  const removeStagedFile = useCallback((localId: string) => {
-    setStagedFiles((prev) => {
-      const target = prev.find((f) => f.localId === localId);
-      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
-      return prev.filter((f) => f.localId !== localId);
-    });
-  }, []);
-
-  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    if (editTarget) return;
-    const items = Array.from(e.clipboardData?.items || []);
-    const pastedFiles: File[] = [];
-    for (const item of items) {
-      if (item.kind === 'file') {
-        const f = item.getAsFile();
-        if (f) pastedFiles.push(f);
-      }
-    }
-    if (pastedFiles.length === 0 && e.clipboardData?.files?.length) {
-      pastedFiles.push(...Array.from(e.clipboardData.files));
-    }
-    if (pastedFiles.length > 0) {
-      const hasPlainText = Boolean(e.clipboardData?.getData('text/plain'));
-      if (!hasPlainText) {
-        e.preventDefault();
-      }
-      stageIncomingFiles(pastedFiles, true);
-    }
-  };
 
   const jumpToMessageInCurrentChat = useCallback(
     async (msgId: number) => {
@@ -550,15 +718,53 @@ export const ChatView: React.FC<ChatViewProps> = ({
     [onOpenUserProfile, onNavigateInternal, portalOrigin]
   );
 
-  // Close reaction picker on Escape
+  // Close reaction picker, viewers modal & message context menu on Escape or click outside
   useEffect(() => {
-    if (pickerMsgId === null) return;
+    if (pickerMsgId === null && !msgContextMenu && !viewersModal) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPickerMsgId(null);
+      if (e.key === 'Escape') {
+        setPickerMsgId(null);
+        setMsgContextMenu(null);
+        setViewersModal(null);
+      }
+    };
+    const onClick = () => {
+      if (msgContextMenu) setMsgContextMenu(null);
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [pickerMsgId]);
+    window.addEventListener('click', onClick);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('click', onClick);
+    };
+  }, [pickerMsgId, msgContextMenu, viewersModal]);
+
+  const handleOpenViewers = useCallback(async (messageId: number) => {
+    setMsgContextMenu(null);
+    setViewersModal({ messageId, loading: true, viewers: [] });
+    try {
+      const res = await getMessageViewers(messageId);
+      setViewersModal({ messageId, loading: false, viewers: res.viewers });
+    } catch (err) {
+      setViewersModal({
+        messageId,
+        loading: false,
+        viewers: [],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, []);
+
+  const handleInsertQuote = useCallback(
+    (msg: ChatMessage, authorName: string, selectedText: string) => {
+      const body = (selectedText || stripBbCode(msg.text) || '[Вложение]').trim();
+      const block = buildBitrixQuoteBlock(authorName, msg.date, dialogId, msg.id, body);
+      setEditTarget(null);
+      setQuoteInsert((prev) => ({ seq: (prev?.seq || 0) + 1, text: block }));
+      setMsgContextMenu(null);
+    },
+    [dialogId]
+  );
 
   const handleLoadOlder = async () => {
     const oldest = messages.find((m) => m.id > 0);
@@ -586,6 +792,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
           if (Object.keys(v2Older.reactions).length > 0) {
             setReactionsMap((prev) => ({ ...prev, ...v2Older.reactions }));
           }
+          if (Object.keys(v2Older.additionalMessages).length > 0) {
+            setAdditionalMessages((prev) => ({ ...prev, ...v2Older.additionalMessages }));
+          }
+          if (Object.keys(v2Older.replyIdByMessage).length > 0) {
+            setReplyIdByMessage((prev) => ({ ...prev, ...v2Older.replyIdByMessage }));
+          }
+          if (Object.keys(v2Older.forwardByMessage).length > 0) {
+            setForwardByMessage((prev) => ({ ...prev, ...v2Older.forwardByMessage }));
+          }
+          if (Object.keys(v2Older.viewedByOthersByMessage).length > 0) {
+            setViewedByOthers((prev) => ({ ...prev, ...v2Older.viewedByOthersByMessage }));
+          }
           if (supportsThreads && Object.keys(v2Older.commentInfo).length > 0) {
             setCommentThreads((prev) => ({ ...prev, ...v2Older.commentInfo }));
           }
@@ -607,103 +825,103 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const handleSend = async () => {
-    const text = draft.trim();
-    const hasFiles = stagedFiles.length > 0;
-    if ((!text && !hasFiles) || sending) return;
+  const handleComposerSendText = useCallback(
+    async (text: string): Promise<boolean> => {
+      if (sending) return false;
 
-    // Editing an existing message
-    if (editTarget) {
-      if (!text) return;
+      if (editTarget) {
+        setSending(true);
+        try {
+          await updateMessage(editTarget.id, text);
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === editTarget.id
+                ? { ...m, text, params: { ...m.params, IS_EDITED: 'Y' } }
+                : m
+            )
+          );
+          setEditTarget(null);
+          return true;
+        } catch (err) {
+          setError(err instanceof Error ? err.message : String(err));
+          return false;
+        } finally {
+          setSending(false);
+        }
+      }
+
+      const finalBody = replyTarget
+        ? `------------------------------------------------------\n${replyTarget.author}\n${replyTarget.text}\n------------------------------------------------------\n${text}`
+        : text;
+
+      const tempId = -Date.now();
+      const optimistic: ChatMessage = {
+        id: tempId,
+        chat_id: 0,
+        author_id: Number(myUserId),
+        date: new Date().toISOString(),
+        text: finalBody,
+        pending: true,
+      };
+
+      stickToBottomRef.current = true;
+      setMessages((prev) => [...prev, optimistic]);
+      setReplyTarget(null);
       setSending(true);
+
       try {
-        await updateMessage(editTarget.id, text);
+        const createdId = await sendMessage(dialogId, finalBody);
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === editTarget.id
-              ? { ...m, text, params: { ...m.params, IS_EDITED: 'Y' } }
-              : m
+            m.id === tempId ? { ...m, id: createdId || tempId, pending: false } : m
           )
         );
-        setEditTarget(null);
-        setDraft('');
+        onMessageSentRef.current?.();
+        void fetchLatestRef.current(true);
+        return true;
       } catch (err) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === tempId ? { ...m, pending: false, failed: true } : m))
+        );
         setError(err instanceof Error ? err.message : String(err));
+        return false;
       } finally {
         setSending(false);
       }
-      return;
-    }
+    },
+    [dialogId, editTarget, myUserId, replyTarget, sending]
+  );
 
-    const finalBody = replyTarget
-      ? `------------------------------------------------------\n${replyTarget.author}\n${replyTarget.text}\n------------------------------------------------------\n${text}`
-      : text;
+  const handleComposerSendFiles = useCallback(
+    async (payloads: OutgoingChatFile[], caption: string): Promise<boolean> => {
+      if (sending) return false;
+      const finalBody = replyTarget
+        ? `------------------------------------------------------\n${replyTarget.author}\n${replyTarget.text}\n------------------------------------------------------\n${caption}`
+        : caption;
 
-    // Sending message with attached files / pasted images
-    if (hasFiles) {
-      const filesToSend = [...stagedFiles];
       setSending(true);
       setError('');
       try {
-        const payloads = await Promise.all(
-          filesToSend.map(async (item) => ({
-            name: item.name,
-            mime: item.mime,
-            bytes: new Uint8Array(await item.file.arrayBuffer()),
-          }))
-        );
         await sendChatFiles(chatIdNum, dialogId, payloads, finalBody);
-        for (const item of filesToSend) {
-          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-        }
-        setStagedFiles([]);
-        setDraft('');
         setReplyTarget(null);
         stickToBottomRef.current = true;
         onMessageSentRef.current?.();
         await fetchLatestRef.current(true);
+        return true;
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
+        return false;
       } finally {
         setSending(false);
       }
-      return;
-    }
+    },
+    [chatIdNum, dialogId, replyTarget, sending]
+  );
 
-    const tempId = -Date.now();
-    const optimistic: ChatMessage = {
-      id: tempId,
-      chat_id: 0,
-      author_id: Number(myUserId),
-      date: new Date().toISOString(),
-      text: finalBody,
-      pending: true,
-    };
-
-    stickToBottomRef.current = true;
-    setMessages((prev) => [...prev, optimistic]);
-    setDraft('');
+  const handleCancelComposerContext = useCallback(() => {
     setReplyTarget(null);
-    setSending(true);
-
-    try {
-      const createdId = await sendMessage(dialogId, finalBody);
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === tempId ? { ...m, id: createdId || tempId, pending: false } : m
-        )
-      );
-      onMessageSentRef.current?.();
-      void fetchLatestRef.current(true);
-    } catch (err) {
-      setMessages((prev) =>
-        prev.map((m) => (m.id === tempId ? { ...m, pending: false, failed: true } : m))
-      );
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSending(false);
-    }
-  };
+    setEditTarget(null);
+  }, []);
 
   const handleToggleReaction = async (messageId: number, code: string) => {
     setPickerMsgId(null);
@@ -814,6 +1032,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
+  const messageByIdMap = React.useMemo(() => {
+    const map = new Map<number, ChatMessage>();
+    for (const [k, v] of Object.entries(additionalMessages)) {
+      map.set(Number(k), v);
+    }
+    for (const m of messages) {
+      if (m.id > 0) map.set(m.id, m);
+    }
+    return map;
+  }, [additionalMessages, messages]);
+
   const resolvedPeer = isPersonalDialog ? peerUser || users[Number(dialogId)] || null : null;
   const headerTitle = resolvedPeer?.name || title;
   const headerAvatarUrl = resolvedPeer?.avatar || avatarUrl;
@@ -891,6 +1120,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       )}
 
       <div className="messages-scroll" ref={scrollRef} onScroll={handleScroll}>
+        <div className="messages-inner" ref={innerRef}>
         {hasMoreOlder && messages.length >= 20 && (
           <button
             className="load-older-btn"
@@ -966,6 +1196,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
             const flushTopImages = hasMediaFiles && !msg.text && (!showAuthor || isPureImage);
             const hideOverlayMeta = Boolean(isPureImage && playingVideoMsgIds[msg.id]);
 
+            const replyId = Number(msg.params?.REPLY_ID || replyIdByMessage[msg.id] || 0);
+            const fwdInfo = forwardByMessage[msg.id];
+            const fwdUserName = fwdInfo?.userId ? users[fwdInfo.userId]?.name : '';
+            const repliedMsg = replyId > 0 ? messageByIdMap.get(replyId) || null : null;
+            const repliedAuthorName = repliedMsg
+              ? users[repliedMsg.author_id]?.name ||
+                (String(repliedMsg.author_id) === String(myUserId)
+                  ? 'Вы'
+                  : repliedMsg.author_id > 0
+                    ? `Пользователь #${repliedMsg.author_id}`
+                    : 'Bitrix24')
+              : '';
+            const repliedSnippet = repliedMsg
+              ? stripBbCode(repliedMsg.text) || '[Вложение]'
+              : '';
             const hasAttaches = Array.isArray(msg.params?.ATTACH) && msg.params.ATTACH.length > 0;
 
             return (
@@ -978,7 +1223,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     highlightedMsgId === msg.id ? ' msg-highlight' : ''
                   }`}
                 >
-                  {!isSystem && !isOwn && (
+                  {!isSystem && (
                     <div
                       className={onOpenUserProfile ? 'clickable-user' : undefined}
                       onClick={() => onOpenUserProfile?.(msg.author_id)}
@@ -1004,7 +1249,33 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       </div>
                     )}
 
-                    <div className={`msg-bubble${isPureImage ? ' image-only' : ''}`}>
+                    <div
+                      className={`msg-bubble${isPureImage ? ' image-only' : ''}`}
+                      onContextMenu={(e) => {
+                        if (isSystem || msg.id <= 0) return;
+                        e.preventDefault();
+                        const sel = window.getSelection();
+                        let selectedText = '';
+                        if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+                          const rawSel = sel.toString().trim();
+                          if (rawSel && e.currentTarget.contains(sel.anchorNode)) {
+                            selectedText = rawSel;
+                          }
+                        }
+                        const menuW = 235;
+                        const menuH = isOwn ? 175 : 115;
+                        const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
+                        const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
+                        setMsgContextMenu({
+                          x: Math.max(8, x),
+                          y: Math.max(8, y),
+                          msg,
+                          authorName,
+                          isOwn,
+                          selectedText,
+                        });
+                      }}
+                    >
                       {!isPureImage && showAuthor && (
                         <div
                           className={`msg-author${onOpenUserProfile ? ' clickable-user' : ''}`}
@@ -1012,6 +1283,28 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         >
                           {authorName}
                         </div>
+                      )}
+
+                      {fwdInfo && (
+                        <div className="msg-forward-label">
+                          ↪ Переслано{fwdUserName ? ` от ${fwdUserName}` : ''}
+                        </div>
+                      )}
+
+                      {replyId > 0 && (
+                        <button
+                          type="button"
+                          className="reply-quote-card"
+                          onClick={() => void jumpToMessageInCurrentChat(replyId)}
+                          title="Перейти к цитируемому сообщению"
+                        >
+                          {repliedAuthorName && (
+                            <div className="reply-quote-author">{repliedAuthorName}</div>
+                          )}
+                          <div className="reply-quote-text">
+                            {repliedSnippet || `Сообщение #${replyId}`}
+                          </div>
+                        </button>
                       )}
 
                       {msg.text ? (
@@ -1103,8 +1396,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         </div>
                       )}
 
-                      {hasThreadButton && threadInfo && (
-                        <div>
+                      {hasThreadButton && threadInfo ? (
+                        <div className="msg-footer-row">
                           <button
                             className="thread-trigger"
                             onClick={() => void handleTriggerThread(msg, authorName)}
@@ -1112,21 +1405,75 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             <MessageSquare size={13} />
                             <span>Комментарии ({threadCount})</span>
                             {threadUnread > 0 && (
-                              <span className="unread-pill" style={{ height: 17, minWidth: 17, fontSize: 10 }}>
+                              <span
+                                className="unread-pill"
+                                style={{ height: 17, minWidth: 17, fontSize: 10 }}
+                              >
                                 {threadUnread}
                               </span>
                             )}
                           </button>
-                        </div>
-                      )}
 
-                      {!hideOverlayMeta && (
-                        <div className={`msg-meta${isPureImage ? ' overlay' : ''}`}>
-                          {msg.params?.IS_EDITED === 'Y' && <span>изм.</span>}
-                          {msg.pending && <span>отправка...</span>}
-                          {msg.failed && <span style={{ color: 'var(--danger)' }}>ошибка</span>}
-                          <span>{formatMessageTime(msg.date)}</span>
+                          {!hideOverlayMeta && (
+                            <div className="msg-meta inline">
+                              {msg.params?.IS_EDITED === 'Y' && <span>изм.</span>}
+                              {msg.pending && <span>отправка...</span>}
+                              {msg.failed && <span style={{ color: 'var(--danger)' }}>ошибка</span>}
+                              <span>{formatMessageTime(msg.date)}</span>
+                              {isOwn && msg.id > 0 && !msg.pending && !msg.failed && (
+                                <button
+                                  type="button"
+                                  className={`msg-read-tick${viewedByOthers[msg.id] ? ' read' : ''}`}
+                                  title={
+                                    viewedByOthers[msg.id]
+                                      ? 'Прочитано (нажмите, чтобы посмотреть кем)'
+                                      : 'Доставлено (ещё не прочитано)'
+                                  }
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleOpenViewers(msg.id);
+                                  }}
+                                >
+                                  {viewedByOthers[msg.id] ? (
+                                    <CheckCheck size={14} />
+                                  ) : (
+                                    <Check size={13} />
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
+                      ) : (
+                        !hideOverlayMeta && (
+                          <div className={`msg-meta${isPureImage ? ' overlay' : ''}`}>
+                            {msg.params?.IS_EDITED === 'Y' && <span>изм.</span>}
+                            {msg.pending && <span>отправка...</span>}
+                            {msg.failed && <span style={{ color: 'var(--danger)' }}>ошибка</span>}
+                            <span>{formatMessageTime(msg.date)}</span>
+                            {isOwn && msg.id > 0 && !msg.pending && !msg.failed && (
+                              <button
+                                type="button"
+                                className={`msg-read-tick${viewedByOthers[msg.id] ? ' read' : ''}`}
+                                title={
+                                  viewedByOthers[msg.id]
+                                    ? 'Прочитано (нажмите, чтобы посмотреть кем)'
+                                    : 'Доставлено (ещё не прочитано)'
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleOpenViewers(msg.id);
+                                }}
+                              >
+                                {viewedByOthers[msg.id] ? (
+                                  <CheckCheck size={14} />
+                                ) : (
+                                  <Check size={13} />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        )
                       )}
                     </div>
 
@@ -1247,15 +1594,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             onClick={() => {
                               setEditTarget(msg);
                               setReplyTarget(null);
-                              setDraft(msg.text);
-                              requestAnimationFrame(() => {
-                                const el = textareaRef.current;
-                                if (el) {
-                                  el.focus();
-                                  el.selectionStart = el.value.length;
-                                  el.selectionEnd = el.value.length;
-                                }
-                              });
                             }}
                           >
                             <Pencil size={13} />
@@ -1276,137 +1614,162 @@ export const ChatView: React.FC<ChatViewProps> = ({
             );
           })
         )}
+        </div>
       </div>
 
-      <div
-        className={`composer-wrap${dragOver ? ' drag-over' : ''}`}
-        onDragOver={(e) => {
-          if (editTarget) return;
-          e.preventDefault();
-          if (!dragOver) setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDragOver(false);
-          if (editTarget) return;
-          const dropped = Array.from(e.dataTransfer?.files || []);
-          if (dropped.length > 0) stageIncomingFiles(dropped, false);
-        }}
-      >
-        {(replyTarget || editTarget) && (
-          <div className="composer-context">
-            <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {editTarget ? (
-                <>
-                  <strong>Редактирование:</strong> {stripBbCode(editTarget.text)}
-                </>
-              ) : (
-                <>
-                  <strong>Ответ {replyTarget?.author}:</strong> {replyTarget?.text}
-                </>
-              )}
-            </div>
-            <button
-              className="msg-mini-btn"
-              onClick={() => {
-                setReplyTarget(null);
-                setEditTarget(null);
-                if (editTarget) setDraft('');
-              }}
-            >
-              <X size={13} />
-            </button>
-          </div>
-        )}
+      <ChatComposer
+        dialogId={dialogId}
+        replyTarget={replyTarget}
+        editTarget={editTarget}
+        quoteInsert={quoteInsert}
+        sending={sending}
+        onCancelContext={handleCancelComposerContext}
+        onSendText={handleComposerSendText}
+        onSendFiles={handleComposerSendFiles}
+        onError={setError}
+      />
 
-        {!editTarget && stagedFiles.length > 0 && (
-          <div className="composer-attachments">
-            {stagedFiles.map((item) =>
-              item.isImage && item.previewUrl ? (
-                <div key={item.localId} className="pending-img-tile" title={item.name}>
-                  <img src={item.previewUrl} alt={item.name} />
-                  <button
-                    className="pending-remove-btn"
-                    title="Убрать"
-                    onClick={() => removeStagedFile(item.localId)}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              ) : (
-                <div key={item.localId} className="pending-file-tile" title={item.name}>
-                  <FileText size={14} />
-                  <span className="pending-file-name">{item.name}</span>
-                  <span className="pending-file-size">{formatFileSize(item.size)}</span>
-                  <button
-                    className="pending-file-x"
-                    title="Убрать"
-                    onClick={() => removeStagedFile(item.localId)}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
+      {msgContextMenu && (
+        <div
+          className="context-menu"
+          style={{ left: msgContextMenu.x, top: msgContextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="context-menu-item"
+            onClick={() =>
+              handleInsertQuote(
+                msgContextMenu.msg,
+                msgContextMenu.authorName,
+                msgContextMenu.selectedText
               )
-            )}
-          </div>
-        )}
+            }
+          >
+            <Quote size={15} />
+            <span>
+              {msgContextMenu.selectedText ? 'Цитировать выделенное' : 'Цитировать'}
+            </span>
+          </button>
 
-        <div className="composer-bar">
-          {!editTarget && (
+          <button
+            className="context-menu-item"
+            onClick={() => {
+              const textToCopy =
+                msgContextMenu.selectedText || stripBbCode(msgContextMenu.msg.text);
+              if (textToCopy) void navigator.clipboard?.writeText(textToCopy);
+              setMsgContextMenu(null);
+            }}
+          >
+            <Copy size={15} />
+            <span>
+              {msgContextMenu.selectedText ? 'Копировать выделенное' : 'Копировать текст'}
+            </span>
+          </button>
+
+          <button
+            className="context-menu-item"
+            onClick={() => void handleOpenViewers(msgContextMenu.msg.id)}
+          >
+            <Eye size={15} />
+            <span>Кто прочитал</span>
+          </button>
+
+          {msgContextMenu.isOwn && msgContextMenu.msg.params?.IS_DELETED !== 'Y' && (
             <>
-              <input
-                ref={filePickerRef}
-                type="file"
-                multiple
-                style={{ display: 'none' }}
-                onChange={(e) => {
-                  const chosen = Array.from(e.target.files || []);
-                  e.target.value = '';
-                  if (chosen.length > 0) stageIncomingFiles(chosen, false);
-                }}
-              />
+              <div className="context-menu-sep" />
               <button
-                className="attach-btn"
-                type="button"
-                disabled={sending}
-                title="Прикрепить файлы (также можно вставить скриншот через Ctrl+V или перетащить сюда)"
-                onClick={() => filePickerRef.current?.click()}
+                className="context-menu-item"
+                onClick={() => {
+                  setEditTarget(msgContextMenu.msg);
+                  setReplyTarget(null);
+                  setMsgContextMenu(null);
+                }}
               >
-                <Paperclip size={18} />
+                <Pencil size={15} />
+                <span>Редактировать</span>
+              </button>
+              <button
+                className="context-menu-item"
+                style={{ color: 'var(--danger)' }}
+                onClick={() => {
+                  const target = msgContextMenu.msg;
+                  setMsgContextMenu(null);
+                  void handleDelete(target);
+                }}
+              >
+                <Trash2 size={15} />
+                <span>Удалить</span>
               </button>
             </>
           )}
-
-          <textarea
-            ref={textareaRef}
-            className="composer-input"
-            rows={1}
-            placeholder={
-              stagedFiles.length > 0
-                ? 'Подпись к файлам (необязательно)... Enter — отправить'
-                : 'Написать сообщение... (Enter — отправить, Shift+Enter — перенос, Ctrl+V — вставить картинку)'
-            }
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onPaste={handlePaste}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleSend();
-              }
-            }}
-          />
-          <button
-            className="send-btn"
-            disabled={sending || (!draft.trim() && stagedFiles.length === 0)}
-            onClick={() => void handleSend()}
-            title="Отправить"
-          >
-            {sending ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
-          </button>
         </div>
-      </div>
+      )}
+      {viewersModal && (
+        <div className="profile-modal-overlay" onClick={() => setViewersModal(null)}>
+          <div className="profile-modal viewers-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="profile-modal-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Eye size={17} style={{ color: 'var(--accent)' }} />
+                <h2 className="profile-modal-title" style={{ fontSize: 15.5 }}>
+                  Прочитали сообщение
+                  {!viewersModal.loading ? ` (${viewersModal.viewers.length})` : ''}
+                </h2>
+              </div>
+              <button className="icon-btn" onClick={() => setViewersModal(null)} title="Закрыть (Esc)">
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="profile-modal-body" style={{ padding: '12px 16px 16px' }}>
+              {viewersModal.loading ? (
+                <div className="list-empty" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, padding: 20 }}>
+                  <Loader2 size={16} className="spin" /> Загружаю список...
+                </div>
+              ) : viewersModal.error ? (
+                <div className="alert-error" style={{ marginTop: 0 }}>{viewersModal.error}</div>
+              ) : viewersModal.viewers.length === 0 ? (
+                <div className="list-empty" style={{ padding: 20 }}>
+                  Пока никто не прочитал это сообщение.
+                </div>
+              ) : (
+                <div className="viewers-list">
+                  {viewersModal.viewers.map((v) => (
+                    <button
+                      key={v.viewId}
+                      type="button"
+                      className="viewer-row"
+                      onClick={() => {
+                        setViewersModal(null);
+                        onOpenUserProfile?.(v.userId);
+                      }}
+                    >
+                      <Avatar
+                        name={v.name}
+                        url={v.avatar}
+                        color={v.color}
+                        size={34}
+                        portalOrigin={portalOrigin}
+                      />
+                      <div className="org-person-text" style={{ flex: 1 }}>
+                        <div className="org-person-name">{v.name}</div>
+                        {v.workPosition && (
+                          <div className="org-person-pos">{v.workPosition}</div>
+                        )}
+                      </div>
+                      {v.dateView && (
+                        <span className="viewer-time">
+                          {formatListDate(v.dateView)} {formatMessageTime(v.dateView)}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {lightboxImage && (
         <ImageLightbox
           file={lightboxImage.file}

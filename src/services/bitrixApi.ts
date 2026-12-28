@@ -313,8 +313,8 @@ export async function checkGithubUpdate(): Promise<AppUpdateInfo> {
   }
   return {
     available: false,
-    currentVersion: '0.1.0',
-    latestVersion: '0.1.0',
+    currentVersion: '0.2.0',
+    latestVersion: '0.2.0',
     releaseUrl: 'https://github.com/tenebrae5/b24-alt/releases',
     releaseNotes: '',
     installerUrl: null,
@@ -575,9 +575,21 @@ export async function getChatReactionsV2(
   reactions: Record<number, MessageReactions>;
   users: Record<number, ChatUser>;
   commentInfo: Record<number, CommentThreadInfo>;
+  additionalMessages: Record<number, ChatMessage>;
+  replyIdByMessage: Record<number, number>;
+  forwardByMessage: Record<number, { userId?: number }>;
+  viewedByOthersByMessage: Record<number, boolean>;
 }> {
   if (!chatId || chatId <= 0) {
-    return { reactions: {}, users: {}, commentInfo: {} };
+    return {
+      reactions: {},
+      users: {},
+      commentInfo: {},
+      additionalMessages: {},
+      replyIdByMessage: {},
+      forwardByMessage: {},
+      viewedByOthersByMessage: {},
+    };
   }
   try {
     const params: Record<string, unknown> = {
@@ -588,10 +600,12 @@ export async function getChatReactionsV2(
       params.filter = { lastId: options.lastId };
     }
     const res = await bitrixCall<{
+      messages?: Array<Record<string, unknown>>;
       reactions?: MessageReactions[];
       users?: ChatUser[];
       usersShort?: ChatUser[];
       commentInfo?: CommentThreadInfo[];
+      additionalMessages?: Array<Record<string, unknown>>;
     }>('im.v2.Chat.Message.list', params);
 
     const reactionsMap: Record<number, MessageReactions> = {};
@@ -624,10 +638,114 @@ export async function getChatReactionsV2(
       }
     }
 
-    return { reactions: reactionsMap, users: usersMap, commentInfo: commentMap };
+    const additionalMap: Record<number, ChatMessage> = {};
+    for (const rawM of res.result?.additionalMessages || []) {
+      const id = Number(rawM?.id || 0);
+      if (!id) continue;
+      additionalMap[id] = {
+        id,
+        chat_id: Number(rawM.chat_id ?? rawM.chatId ?? chatId),
+        author_id: Number(rawM.author_id ?? rawM.authorId ?? 0),
+        date: String(rawM.date || ''),
+        text: String(rawM.text || ''),
+        params: rawM.params as ChatMessage['params'],
+      };
+    }
+
+    const replyIdByMessage: Record<number, number> = {};
+    const forwardByMessage: Record<number, { userId?: number }> = {};
+    const viewedByOthersByMessage: Record<number, boolean> = {};
+    for (const rawM of res.result?.messages || []) {
+      const id = Number(rawM?.id || 0);
+      if (!id) continue;
+      if (typeof rawM.viewedByOthers === 'boolean') {
+        viewedByOthersByMessage[id] = rawM.viewedByOthers;
+      }
+      const rawParams =
+        rawM.params && typeof rawM.params === 'object' && !Array.isArray(rawM.params)
+          ? (rawM.params as Record<string, unknown>)
+          : null;
+      const rid = Number(rawM.replyId ?? rawParams?.REPLY_ID ?? 0);
+      if (rid > 0) {
+        replyIdByMessage[id] = rid;
+      }
+      if (rawM.forward && typeof rawM.forward === 'object' && !Array.isArray(rawM.forward)) {
+        const fwd = rawM.forward as Record<string, unknown>;
+        const fuid = Number(fwd.userId ?? fwd.user_id ?? 0);
+        forwardByMessage[id] = { userId: fuid > 0 ? fuid : undefined };
+      }
+    }
+
+    return {
+      reactions: reactionsMap,
+      users: usersMap,
+      commentInfo: commentMap,
+      additionalMessages: additionalMap,
+      replyIdByMessage,
+      forwardByMessage,
+      viewedByOthersByMessage,
+    };
   } catch {
-    return { reactions: {}, users: {}, commentInfo: {} };
+    return {
+      reactions: {},
+      users: {},
+      commentInfo: {},
+      additionalMessages: {},
+      replyIdByMessage: {},
+      forwardByMessage: {},
+      viewedByOthersByMessage: {},
+    };
   }
+}
+
+export interface MessageViewerItem {
+  viewId: number;
+  userId: number;
+  name: string;
+  workPosition: string;
+  avatar?: string;
+  color?: string;
+  dateView: string;
+}
+
+export async function getMessageViewers(
+  messageId: number
+): Promise<{ viewers: MessageViewerItem[]; hasNextPage: boolean }> {
+  const res = await bitrixCall<{
+    views?: Array<{ id?: number; userId?: number; dateView?: string }>;
+    users?: Array<Record<string, unknown>>;
+    hasNextPage?: boolean;
+  }>('im.v2.Chat.Message.tailViewers', {
+    id: messageId,
+    limit: 50,
+  });
+
+  const usersById = new Map<number, Record<string, unknown>>();
+  for (const u of res.result?.users || []) {
+    const uid = Number(u?.id || 0);
+    if (uid > 0) usersById.set(uid, u);
+  }
+
+  const viewers: MessageViewerItem[] = [];
+  for (const v of res.result?.views || []) {
+    const uid = Number(v?.userId || 0);
+    if (!uid) continue;
+    const u = usersById.get(uid);
+    viewers.push({
+      viewId: Number(v.id || uid),
+      userId: uid,
+      name: String(u?.name || `Пользователь #${uid}`),
+      workPosition: String(u?.workPosition || u?.work_position || ''),
+      avatar: typeof u?.avatar === 'string' ? u.avatar : undefined,
+      color: typeof u?.color === 'string' ? u.color : undefined,
+      dateView: String(v.dateView || ''),
+    });
+  }
+
+  return {
+    viewers,
+    hasNextPage: Boolean(res.result?.hasNextPage),
+  };
 }
 
 export async function addMessageReaction(messageId: number, reaction: string): Promise<void> {
@@ -732,6 +850,15 @@ export async function getTasksList(
   myUserId: string,
   searchQuery?: string
 ): Promise<BitrixTask[]> {
+  const page = await getTasksTablePage(filterMode, myUserId, { searchQuery, start: 0 });
+  return page.tasks;
+}
+
+export async function getTasksTablePage(
+  filterMode: TaskFilterMode,
+  myUserId: string,
+  options?: { searchQuery?: string; start?: number; order?: Record<string, 'asc' | 'desc'> }
+): Promise<{ tasks: BitrixTask[]; total: number; next: number | null }> {
   const filter: Record<string, unknown> = {};
 
   switch (filterMode) {
@@ -755,28 +882,65 @@ export async function getTasksList(
       break;
   }
 
-  if (searchQuery && searchQuery.trim()) {
-    filter['%TITLE'] = searchQuery.trim();
+  if (options?.searchQuery && options.searchQuery.trim()) {
+    filter['%TITLE'] = options.searchQuery.trim();
   }
 
-  const res = await bitrixCall<{ tasks: BitrixTask[] }>('tasks.task.list', {
+  const res = await bitrixCall<{ tasks: Array<Record<string, unknown>> }>('tasks.task.list', {
     filter,
-    order: { ACTIVITY_DATE: 'desc' },
+    order: options?.order || { ACTIVITY_DATE: 'desc' },
     select: [
       'ID',
       'TITLE',
       'DEADLINE',
+      'CREATED_DATE',
+      'PRIORITY',
+      'IS_PINNED',
+      'IS_MUTED',
       'RESPONSIBLE_ID',
       'CREATED_BY',
       'COMMENTS_COUNT',
       'ACTIVITY_DATE',
       'STATUS',
       'GROUP_ID',
+      'TAGS',
+      'UF_TASK_WEBDAV_FILES',
     ],
-    start: 0,
+    start: options?.start ?? 0,
   });
 
-  return res.result?.tasks || [];
+  const tasks: BitrixTask[] = (res.result?.tasks || []).map((raw) => {
+    const t = raw as unknown as BitrixTask;
+    const rawTags = raw.tags;
+    if (Array.isArray(rawTags)) {
+      t.tags = rawTags
+        .map((x) => (typeof x === 'string' ? x : String((x as Record<string, unknown>)?.title || '')))
+        .filter(Boolean);
+    } else if (rawTags && typeof rawTags === 'object') {
+      t.tags = Object.values(rawTags as Record<string, unknown>)
+        .map((x) => (typeof x === 'string' ? x : String((x as Record<string, unknown>)?.title || '')))
+        .filter(Boolean);
+    } else {
+      t.tags = [];
+    }
+    const rawFiles = raw.ufTaskWebdavFiles;
+    if (Array.isArray(rawFiles)) {
+      t.ufTaskWebdavFiles = rawFiles.map(Number).filter((n) => !Number.isNaN(n) && n > 0);
+    } else if (rawFiles && typeof rawFiles === 'object') {
+      t.ufTaskWebdavFiles = Object.values(rawFiles as Record<string, unknown>)
+        .map(Number)
+        .filter((n) => !Number.isNaN(n) && n > 0);
+    } else {
+      t.ufTaskWebdavFiles = [];
+    }
+    return t;
+  });
+
+  return {
+    tasks,
+    total: Number(res.total ?? tasks.length),
+    next: typeof res.next === 'number' ? res.next : null,
+  };
 }
 
 export async function getTaskDetail(taskId: string): Promise<BitrixTask | null> {
@@ -964,6 +1128,107 @@ export async function createSubtask(
   await bitrixCall('tasks.task.add', { fields });
 }
 
+export interface UserWorkgroup {
+  id: number;
+  name: string;
+}
+
+let workgroupsCache: UserWorkgroup[] | null = null;
+
+export async function getUserWorkgroups(): Promise<UserWorkgroup[]> {
+  if (workgroupsCache) return workgroupsCache;
+  try {
+    const res = await bitrixCall<Array<Record<string, unknown>>>('sonet_group.user.groups', {});
+    const list = (Array.isArray(res.result) ? res.result : [])
+      .map((g) => ({
+        id: Number(g.GROUP_ID ?? g.ID ?? 0),
+        name: String(g.GROUP_NAME ?? g.NAME ?? ''),
+      }))
+      .filter((g) => g.id > 0 && g.name);
+    workgroupsCache = list;
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+export async function searchEmployees(query: string): Promise<ChatUser[]> {
+  const q = query.trim();
+  try {
+    const res = await bitrixCall<Array<Record<string, unknown>>>(
+      q ? 'user.search' : 'user.get',
+      q
+        ? { FIND: q, ACTIVE: 'Y', USER_TYPE: 'employee' }
+        : { FILTER: { ACTIVE: 'Y', USER_TYPE: 'employee' }, start: 0 }
+    );
+    return (Array.isArray(res.result) ? res.result : [])
+      .slice(0, 20)
+      .map((u) => {
+        const name = [u.NAME, u.LAST_NAME].filter(Boolean).join(' ').trim() || `#${u.ID}`;
+        return {
+          id: Number(u.ID),
+          name,
+          first_name: String(u.NAME || ''),
+          last_name: String(u.LAST_NAME || ''),
+          avatar: typeof u.PERSONAL_PHOTO === 'string' ? u.PERSONAL_PHOTO : '',
+          work_position: String(u.WORK_POSITION || ''),
+        };
+      })
+      .filter((u) => u.id > 0);
+  } catch {
+    return [];
+  }
+}
+
+export interface CreateTaskInput {
+  title: string;
+  description?: string;
+  responsibleId: number;
+  createdBy: number;
+  deadline?: string; // ISO string
+  priority?: '1' | '2';
+  groupId?: number;
+  accomplices?: number[];
+  auditors?: number[];
+  tags?: string[];
+  taskControl?: boolean;
+  allowChangeDeadline?: boolean;
+  checklist?: string[];
+}
+
+export async function createNewTask(input: CreateTaskInput): Promise<string> {
+  const fields: Record<string, unknown> = {
+    TITLE: input.title.trim(),
+    DESCRIPTION: input.description || '',
+    RESPONSIBLE_ID: input.responsibleId,
+    CREATED_BY: input.createdBy,
+    PRIORITY: input.priority || '1',
+    TASK_CONTROL: input.taskControl ? 'Y' : 'N',
+    ALLOW_CHANGE_DEADLINE: input.allowChangeDeadline !== false ? 'Y' : 'N',
+  };
+  if (input.deadline) fields.DEADLINE = input.deadline;
+  if (input.groupId && input.groupId > 0) fields.GROUP_ID = input.groupId;
+  if (input.accomplices && input.accomplices.length > 0) fields.ACCOMPLICES = input.accomplices;
+  if (input.auditors && input.auditors.length > 0) fields.AUDITORS = input.auditors;
+  if (input.tags && input.tags.length > 0) fields.TAGS = input.tags;
+
+  const res = await bitrixCall<{ task?: { id?: string | number } }>('tasks.task.add', { fields });
+  const newId = String(res.result?.task?.id || '');
+  if (!newId) {
+    throw new Error('Bitrix24 не вернул ID созданной задачи');
+  }
+
+  if (input.checklist && input.checklist.length > 0) {
+    for (const itemTitle of input.checklist) {
+      if (itemTitle.trim()) {
+        await addTaskChecklistItem(newId, itemTitle.trim()).catch(() => {});
+      }
+    }
+  }
+
+  return newId;
+}
+
 export async function resolveTaskChatId(taskId: string, knownChatId?: string | number): Promise<number | null> {
   if (knownChatId && Number(knownChatId) > 0) {
     return Number(knownChatId);
@@ -1036,6 +1301,10 @@ export async function getTaskChatInfoByChatId(chatId: number): Promise<{
 const imageMemoryCache = new Map<number, string>();
 const imageInflight = new Map<number, Promise<string>>();
 
+export function getCachedImageDataUrlSync(fileId: number): string | null {
+  return imageMemoryCache.get(fileId) ?? null;
+}
+
 export async function fetchBitrixImageDataUrl(fileId: number): Promise<string> {
   const cached = imageMemoryCache.get(fileId);
   if (cached) return cached;
@@ -1067,6 +1336,14 @@ export async function fetchBitrixImageDataUrl(fileId: number): Promise<string> {
 
 const downloadUrlCache = new Map<number, { url: string; ts: number }>();
 const DOWNLOAD_URL_TTL_MS = 15 * 60 * 1000;
+
+export function getCachedDownloadUrlSync(fileId: number): string | null {
+  const cached = downloadUrlCache.get(fileId);
+  if (cached && Date.now() - cached.ts < DOWNLOAD_URL_TTL_MS) {
+    return cached.url;
+  }
+  return null;
+}
 
 export async function getBitrixFileDownloadUrl(fileId: number): Promise<string> {
   const cached = downloadUrlCache.get(fileId);

@@ -50,6 +50,7 @@ export function stripBbCode(raw: string): string {
     .replace(/`([^`\n]+)`/g, '$1')
     .replace(/^#{1,3}\s+/gm, '')
     .replace(/^>\s?/gm, '')
+    .replace(/#[a-zA-Z0-9_]+\/\d+/g, '')
     .replace(/-{20,}/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -181,7 +182,7 @@ function parseMarkdownBlocks(chunk: string): BbNode[] {
 }
 
 const INLINE_TOKEN_RE =
-  /(`([^`\n]+)`|\[B\]([\s\S]*?)\[\/B\]|\[I\]([\s\S]*?)\[\/I\]|\[U\]([\s\S]*?)\[\/U\]|\[S\]([\s\S]*?)\[\/S\]|\[URL=([^\]]+)\]([\s\S]*?)\[\/URL\]|\[URL\]([\s\S]*?)\[\/URL\]|\[USER=(\d+)(?:\s+[^\]]*)?\]([\s\S]*?)\[\/USER\]|\[CHAT=(\d+)(?:\s+[^\]]*)?\]([\s\S]*?)\[\/CHAT\]|\[CONTEXT=([^\]]+)\]([\s\S]*?)\[\/CONTEXT\]|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*\n]+?)\*\*|~~([^~\n]+?)~~|(?<![*\w])\*([^*\s\n](?:[^*\n]*?[^*\s\n])?)\*(?![*\w])|https?:\/\/[^\s<>\[\]()]+)/gi;
+  /(`([^`\n]+)`|\[B\]([\s\S]*?)\[\/B\]|\[I\]([\s\S]*?)\[\/I\]|\[U\]([\s\S]*?)\[\/U\]|\[S\]([\s\S]*?)\[\/S\]|\[URL=([^\]]+)\]([\s\S]*?)\[\/URL\]|\[URL\]([\s\S]*?)\[\/URL\]|\[USER=(\d+)(?:\s+[^\]]*)?\]([\s\S]*?)\[\/USER\]|\[CHAT=(\d+)(?:\s+[^\]]*)?\]([\s\S]*?)\[\/CHAT\]|\[CONTEXT=([^\]]+)\]([\s\S]*?)\[\/CONTEXT\]|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*\n]+?)\*\*|~~([^~\n]+?)~~|(?<![*\w])\*([^*\s\n](?:[^*\n]*?[^*\s\n])?)\*(?![*\w])|#((?:chat|sg)?\d+\/\d+)|https?:\/\/[^\s<>\[\]()]+)/gi;
 
 function parseContextTarget(rawTarget: string): { dialogId: string; messageId?: number } {
   const clean = rawTarget.trim();
@@ -256,6 +257,15 @@ function parseInline(input: string): BbNode[] {
     } else if (m[20] !== undefined) {
       // Markdown *italic*
       out.push({ type: 'italic', children: parseInline(m[20]) });
+    } else if (m[21] !== undefined) {
+      // Native Bitrix24 quote jump ref: #chat15457/738821
+      const target = parseContextTarget(m[21]);
+      out.push({
+        type: 'contextLink',
+        dialogId: target.dialogId,
+        messageId: target.messageId,
+        label: '↗',
+      });
     } else if (/^https?:\/\//i.test(token)) {
       const cleaned = token.replace(/[.,!?;:]+$/, '');
       const trailing = token.slice(cleaned.length);

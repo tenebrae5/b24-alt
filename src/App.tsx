@@ -10,25 +10,30 @@ import {
   Moon,
   Pin,
   PinOff,
+  Plus,
   RefreshCw,
   Search,
   Settings,
   Sun,
+  Table2,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { Avatar } from './components/Avatar';
 import { ChatView, type ActiveThreadTarget } from './components/ChatView';
+import { CreateTaskModal } from './components/CreateTaskModal';
 import { NotificationsView } from './components/NotificationsView';
 import { SettingsView } from './components/SettingsView';
 import { SetupScreen } from './components/SetupScreen';
 import { getTaskStatusInfo, isTaskOverdue, TaskWorkspace } from './components/TaskWorkspace';
+import { TasksTableView } from './components/TasksTableView';
 import { ThreadDrawer } from './components/ThreadDrawer';
 import { UpdateModal } from './components/UpdateModal';
 import { UserProfileModal } from './components/UserProfileModal';
 import {
   checkGithubUpdate,
   extractPortalOrigin,
+  getChatReactionsV2,
   getDialogMessages,
   getProfile,
   getRecentChatsAndChannels,
@@ -43,6 +48,11 @@ import {
   updateTrayTooltip,
 } from './services/bitrixApi';
 import { formatListDate, stripBbCode } from './services/bbcode';
+import {
+  clearChatMemorySnapshots,
+  getChatSnapshotSync,
+  setChatSnapshotSync,
+} from './services/chatMemoryStore';
 import { cacheGet, cacheSet } from './services/localCache';
 import { dispatchDesktopNotification, ensureNotificationPermission } from './services/notifier';
 import type {
@@ -159,6 +169,7 @@ export const App: React.FC = () => {
   const [selectedTask, setSelectedTask] = useState<BitrixTask | null>(null);
   const [activeThread, setActiveThread] = useState<ActiveThreadTarget | null>(null);
   const [profileModalUserId, setProfileModalUserId] = useState<number | null>(null);
+  const [createTaskOpen, setCreateTaskOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
@@ -180,6 +191,7 @@ export const App: React.FC = () => {
   const prevCommentCountersRef = useRef<Record<string, number>>({});
   const prevNotifyCountRef = useRef<number>(0);
   const selectedDialogRef = useRef<string | null>(null);
+  const prefetchedRef = useRef(false);
 
   selectedDialogRef.current = selectedDialogId;
 
@@ -357,6 +369,52 @@ export const App: React.FC = () => {
         prevCommentCountersRef.current = flattenChannelCommentMap(freshCounters.CHANNEL_COMMENT);
         prevNotifyCountRef.current = Number(freshCounters.TYPE?.NOTIFY || 0);
         initializedSnapshotRef.current = true;
+
+        // Gently prefetch top 8 recent dialogs into L1 RAM cache in the background for 0ms opening
+        if (!prefetchedRef.current) {
+          prefetchedRef.current = true;
+          const topItems = [...allNow.values()].slice(0, 8);
+          void (async () => {
+            for (const item of topItems) {
+              if (getChatSnapshotSync(item.id)) continue;
+              try {
+                const cid = item.chat_id > 0 ? item.chat_id : 0;
+                const [v1, v2] = await Promise.all([
+                  getDialogMessages(item.id, { limit: 40 }),
+                  cid > 0 ? getChatReactionsV2(cid, { limit: 40 }) : Promise.resolve(null),
+                ]);
+                const mergedUsers = { ...v1.users, ...(v2?.users || {}) };
+                setChatSnapshotSync(item.id, {
+                  chatId: v1.chatId || cid,
+                  messages: v1.messages,
+                  users: mergedUsers,
+                  files: v1.files,
+                  reactions: v2?.reactions || {},
+                  commentInfo: v2?.commentInfo || {},
+                  additionalMessages: v2?.additionalMessages || {},
+                  replyIdByMessage: v2?.replyIdByMessage || {},
+                  forwardByMessage: v2?.forwardByMessage || {},
+                  viewedByOthersByMessage: v2?.viewedByOthersByMessage || {},
+                  hasMoreOlder: v1.messages.length >= 40,
+                  updatedAt: Date.now(),
+                });
+                void cacheSet(`msgs:${item.id}`, { ...v1, users: mergedUsers });
+                if (v2) {
+                  void cacheSet(`v2meta:${item.id}`, {
+                    reactions: v2.reactions,
+                    commentInfo: v2.commentInfo,
+                    additionalMessages: v2.additionalMessages,
+                    replyIdByMessage: v2.replyIdByMessage,
+                    forwardByMessage: v2.forwardByMessage,
+                    viewedByOthersByMessage: v2.viewedByOthersByMessage,
+                  });
+                }
+              } catch {
+                // non-fatal background prefetch
+              }
+            }
+          })();
+        }
         return;
       }
 
@@ -649,7 +707,12 @@ export const App: React.FC = () => {
       setSelectedTask(null);
       setActiveThread(null);
       setNavSection((cur) =>
-        cur === 'settings' || cur === 'tasks' || cur === 'notifications' ? 'all' : cur
+        cur === 'settings' ||
+        cur === 'tasks' ||
+        cur === 'tasks_table' ||
+        cur === 'notifications'
+          ? 'all'
+          : cur
       );
       if (fallbackTitle) {
         setAdHocDialogMeta({ id: targetDialogId, title: fallbackTitle });
@@ -754,6 +817,14 @@ export const App: React.FC = () => {
         </button>
 
         <button
+          className={`rail-btn${navSection === 'tasks_table' ? ' active' : ''}`}
+          title="Таблица задач"
+          onClick={() => setNavSection('tasks_table')}
+        >
+          <Table2 size={20} />
+        </button>
+
+        <button
           className={`rail-btn${navSection === 'notifications' ? ' active' : ''}`}
           title="Уведомления"
           onClick={() => setNavSection('notifications')}
@@ -821,8 +892,21 @@ export const App: React.FC = () => {
         </div>
       </nav>
 
-      {/* Notifications / Settings Full View OR Sidebar + Workspace */}
-      {navSection === 'notifications' ? (
+      {/* Full-Width Views (Tasks Table / Notifications / Settings) OR Sidebar + Workspace */}
+      {navSection === 'tasks_table' ? (
+        <TasksTableView
+          myUserId={profile.ID}
+          portalOrigin={portalOrigin}
+          onOpenTask={(task) => {
+            setSelectedDialogId(null);
+            setActiveThread(null);
+            setSelectedTask(task);
+            setNavSection('tasks');
+          }}
+          onOpenUserProfile={(uid) => setProfileModalUserId(uid)}
+          onCreateTask={() => setCreateTaskOpen(true)}
+        />
+      ) : navSection === 'notifications' ? (
         <NotificationsView
           myUserId={profile.ID}
           portalOrigin={portalOrigin}
@@ -844,6 +928,8 @@ export const App: React.FC = () => {
           onCustomWallpaperChange={setCustomWallpaperUrl}
           onConfigChange={setConfig}
           onDisconnect={() => {
+            clearChatMemorySnapshots();
+            prefetchedRef.current = false;
             setProfile(null);
             setConfig((c) => ({ ...c, webhookUrl: '' }));
             setRecentItems([]);
@@ -866,13 +952,25 @@ export const App: React.FC = () => {
                   {navSection === 'channels' && 'Каналы'}
                   {navSection === 'tasks' && 'Задачи'}
                 </h2>
-                <button
-                  className="msg-mini-btn"
-                  title="Обновить"
-                  onClick={() => (navSection === 'tasks' ? void loadTasks() : void syncNow())}
-                >
-                  <RefreshCw size={14} />
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  {navSection === 'tasks' && (
+                    <button
+                      className="icon-btn primary"
+                      style={{ height: 28, padding: '0 9px', fontSize: 12.5 }}
+                      title="Создать новую задачу"
+                      onClick={() => setCreateTaskOpen(true)}
+                    >
+                      <Plus size={15} />
+                    </button>
+                  )}
+                  <button
+                    className="msg-mini-btn"
+                    title="Обновить"
+                    onClick={() => (navSection === 'tasks' ? void loadTasks() : void syncNow())}
+                  >
+                    <RefreshCw size={14} />
+                  </button>
+                </div>
               </div>
 
               <div className="search-box">
@@ -1062,6 +1160,7 @@ export const App: React.FC = () => {
             ) : selectedDialogItem ? (
               <>
                 <ChatView
+                  key={selectedDialogItem.id}
                   dialogId={selectedDialogItem.id}
                   title={selectedDialogItem.title}
                   subtitle={
@@ -1171,6 +1270,19 @@ export const App: React.FC = () => {
               setProfile(fresh);
               void cacheSet('profile', fresh);
             });
+          }}
+        />
+      )}
+
+      {createTaskOpen && (
+        <CreateTaskModal
+          profile={profile}
+          portalOrigin={portalOrigin}
+          recentDialogs={mergedDialogs}
+          onClose={() => setCreateTaskOpen(false)}
+          onCreated={(newTaskId) => {
+            void loadTasks();
+            handleOpenTaskById(newTaskId);
           }}
         />
       )}

@@ -23,6 +23,7 @@ import {
   type MediaCacheStats,
 } from '../services/bitrixApi';
 import { formatFileSize } from '../services/bbcode';
+import { clearChatMemorySnapshots } from '../services/chatMemoryStore';
 import { cacheClearAll } from '../services/localCache';
 import { dispatchDesktopNotification } from '../services/notifier';
 import type { AppConfig, AppUpdateInfo, BitrixProfile, ChatBackgroundId } from '../types/bitrix';
@@ -96,6 +97,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (clearingCache) return;
     setClearingCache(true);
     try {
+      clearChatMemorySnapshots();
       await Promise.all([cacheClearAll(), clearMediaCache()]);
       await refreshCacheStats();
       setStatusMsg('Кэш сообщений, задач и изображений полностью очищен.');
@@ -503,7 +505,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <h3>Обновления</h3>
         <div className="setting-row">
           <div>
-            <strong>B24 Alt v{updateInfo?.currentVersion || '0.1.0'}</strong>
+            <strong>B24 Alt v{updateInfo?.currentVersion || '0.2.0'}</strong>
             <div className="setting-desc">
               {updateInfo?.available
                 ? `Доступна новая версия v${updateInfo.latestVersion}!`

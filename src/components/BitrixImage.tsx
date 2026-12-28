@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, Image as ImageIcon, Loader2, X } from 'lucide-react';
-import { fetchBitrixImageDataUrl, getBitrixFileDownloadUrl } from '../services/bitrixApi';
+import {
+  fetchBitrixImageDataUrl,
+  getBitrixFileDownloadUrl,
+  getCachedImageDataUrlSync,
+} from '../services/bitrixApi';
 import { formatFileSize } from '../services/bbcode';
 import { openExternalUrl } from '../services/notifier';
 import type { ChatFile } from '../types/bitrix';
@@ -11,13 +15,15 @@ interface BitrixImageProps {
 }
 
 export const BitrixImage: React.FC<BitrixImageProps> = ({ file, onPreviewOpen }) => {
-  const [src, setSrc] = useState<string>('');
+  const [src, setSrc] = useState<string>(() => getCachedImageDataUrlSync(file.id) || '');
   const [failed, setFailed] = useState(false);
-  const [visible, setVisible] = useState(false);
+  const [visible, setVisible] = useState<boolean>(() => Boolean(getCachedImageDataUrlSync(file.id)));
+  const [naturalDims, setNaturalDims] = useState<{ w: number; h: number } | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  // Lazy load only when near viewport
+  // Lazy load only when near viewport (skipped if already in RAM cache)
   useEffect(() => {
+    if (src) return;
     const el = containerRef.current;
     if (!el || typeof IntersectionObserver === 'undefined') {
       setVisible(true);
@@ -34,10 +40,10 @@ export const BitrixImage: React.FC<BitrixImageProps> = ({ file, onPreviewOpen })
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [src]);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || src) return;
     let cancelled = false;
     setFailed(false);
     fetchBitrixImageDataUrl(file.id)
@@ -50,18 +56,25 @@ export const BitrixImage: React.FC<BitrixImageProps> = ({ file, onPreviewOpen })
     return () => {
       cancelled = true;
     };
-  }, [visible, file.id]);
+  }, [visible, file.id, src]);
 
-  // Compute stable preview dimensions for the loading skeleton only
-  let skeletonW = 360;
-  let skeletonH = 240;
-  if (file.image && file.image.width > 0 && file.image.height > 0) {
-    const maxW = 480;
-    const maxH = 520;
-    const scale = Math.min(maxW / file.image.width, maxH / file.image.height, 1);
-    skeletonW = Math.max(140, Math.round(file.image.width * scale));
-    skeletonH = Math.max(100, Math.round(file.image.height * scale));
+  // Compute exact fitted bounds (max 560x540) from metadata or loaded image dimensions.
+  // Passing a definite pixel width on the box prevents Chromium from stretching the parent
+  // message bubble to the image's raw intrinsic width before max-width resolves.
+  const rawW =
+    file.image && file.image.width > 0 ? file.image.width : naturalDims?.w || 0;
+  const rawH =
+    file.image && file.image.height > 0 ? file.image.height : naturalDims?.h || 0;
+
+  let fittedW: number | undefined;
+  let fittedH: number | undefined;
+  if (rawW > 0 && rawH > 0) {
+    const scale = Math.min(560 / rawW, 540 / rawH, 1);
+    fittedW = Math.round(rawW * scale);
+    fittedH = Math.round(rawH * scale);
   }
+  const skeletonW = fittedW ? Math.max(120, fittedW) : 360;
+  const skeletonH = fittedH ? Math.max(80, fittedH) : 240;
 
   if (failed) {
     return (
@@ -91,13 +104,26 @@ export const BitrixImage: React.FC<BitrixImageProps> = ({ file, onPreviewOpen })
     <div
       ref={containerRef}
       className="bitrix-img-box"
-      style={src ? undefined : { width: skeletonW, height: skeletonH }}
+      style={
+        src
+          ? fittedW
+            ? { width: fittedW, maxWidth: '100%' }
+            : undefined
+          : { width: skeletonW, height: skeletonH, maxWidth: '100%' }
+      }
     >
       {src ? (
         <img
           src={src}
           alt={file.name}
           className="file-image-preview"
+          onLoad={(e) => {
+            if (!rawW || !rawH) {
+              const nw = e.currentTarget.naturalWidth;
+              const nh = e.currentTarget.naturalHeight;
+              if (nw > 0 && nh > 0) setNaturalDims({ w: nw, h: nh });
+            }
+          }}
           onClick={() => onPreviewOpen(file, src)}
         />
       ) : (

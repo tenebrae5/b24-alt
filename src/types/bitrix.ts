@@ -311,6 +311,8 @@ export interface BitrixTask {
   description?: string;
   priority?: string; // '2' high (flame), '1' normal, '0' low
   createdDate?: string;
+  isPinned?: string;
+  isMuted?: string;
   deadline?: string | null;
   stageId?: string | number;
   responsibleId?: string;
@@ -351,7 +353,14 @@ export interface LegacyTaskComment {
   POST_MESSAGE: string;
 }
 
-export type NavSection = 'all' | 'chats' | 'channels' | 'tasks' | 'notifications' | 'settings';
+export type NavSection =
+  | 'all'
+  | 'chats'
+  | 'channels'
+  | 'tasks'
+  | 'tasks_table'
+  | 'notifications'
+  | 'settings';
 
 export type TaskFilterMode = 'my_active' | 'created_by_me' | 'participating' | 'all_active' | 'completed';
 

@@ -907,7 +907,7 @@ pub fn run() {
     let http = Client::builder()
         .timeout(Duration::from_secs(25))
         .pool_max_idle_per_host(8)
-        .user_agent("B24-Alt/0.1.0")
+        .user_agent(concat!("B24-Alt/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("failed to build reqwest client");
 
