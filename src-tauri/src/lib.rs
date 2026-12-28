@@ -665,25 +665,42 @@ fn is_installed_app() -> bool {
     false
 }
 
+fn extract_github_download_hrefs(html: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    let needle = "href=\"/tenebrae5/b24-alt/releases/download/";
+    let mut rest = html;
+    while let Some(idx) = rest.find(needle) {
+        let after_quote = &rest[idx + 6..];
+        if let Some(end) = after_quote.find('"') {
+            let path = &after_quote[..end];
+            results.push(format!("https://github.com{path}"));
+            rest = &after_quote[end + 1..];
+        } else {
+            break;
+        }
+    }
+    results
+}
+
 #[tauri::command]
 async fn check_github_update(state: State<'_, AppState>) -> Result<UpdateInfo, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let repo_api = "https://api.github.com/repos/tenebrae5/b24-alt/releases/latest";
+    let releases_base = "https://github.com/tenebrae5/b24-alt/releases";
 
-    let resp = state
+    // Step 1: Resolve latest release tag via github.com redirect (no api.github.com 60 req/hr IP rate limit!)
+    let head_resp = state
         .http
-        .get(repo_api)
-        .header("Accept", "application/vnd.github+json")
+        .head(format!("{releases_base}/latest"))
         .send()
         .await
         .map_err(|e| format!("Не удалось проверить обновления: {e}"))?;
 
-    if resp.status().as_u16() == 404 {
+    if head_resp.status().as_u16() == 404 {
         return Ok(UpdateInfo {
             available: false,
             current_version: current_version.clone(),
             latest_version: current_version,
-            release_url: "https://github.com/tenebrae5/b24-alt/releases".to_string(),
+            release_url: releases_base.to_string(),
             release_notes: String::new(),
             installer_url: None,
             portable_url: None,
@@ -692,57 +709,113 @@ async fn check_github_update(state: State<'_, AppState>) -> Result<UpdateInfo, S
         });
     }
 
-    if !resp.status().is_success() {
-        return Err(format!("GitHub API вернул HTTP {}", resp.status().as_u16()));
+    if !head_resp.status().is_success() {
+        return Err(format!(
+            "GitHub вернул HTTP {}",
+            head_resp.status().as_u16()
+        ));
     }
 
-    let json: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Ошибка ответа GitHub API: {e}"))?;
+    let final_url = head_resp.url().as_str().to_string();
+    let tag = match final_url.split("/releases/tag/").nth(1) {
+        Some(t) if !t.is_empty() => t
+            .split(['?', '#', '/'])
+            .next()
+            .unwrap_or("")
+            .to_string(),
+        _ => {
+            return Ok(UpdateInfo {
+                available: false,
+                current_version: current_version.clone(),
+                latest_version: current_version,
+                release_url: releases_base.to_string(),
+                release_notes: String::new(),
+                installer_url: None,
+                portable_url: None,
+                is_installed_mode: is_installed_app(),
+                published_at: String::new(),
+            });
+        }
+    };
 
-    let tag = json
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&current_version)
-        .to_string();
     let latest_clean = tag.trim().trim_start_matches(['v', 'V']).to_string();
     let available = parse_semver_tuple(&latest_clean) > parse_semver_tuple(&current_version);
-
-    let release_url = json
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/tenebrae5/b24-alt/releases")
-        .to_string();
-    let release_notes = json
-        .get("body")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let published_at = json
-        .get("published_at")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-
+    let mut release_url = format!("{releases_base}/tag/{tag}");
+    let mut release_notes = String::new();
+    let mut published_at = String::new();
     let mut installer_url: Option<String> = None;
     let mut portable_url: Option<String> = None;
 
-    if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
-        for asset in assets {
-            let name = asset
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            let dl = asset
-                .get("browser_download_url")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            if name.ends_with("-setup.exe") || name.ends_with(".msi") {
-                installer_url = dl;
-            } else if name.contains("portable") && name.ends_with(".zip") {
-                portable_url = dl;
+    // Step 2: Only fetch asset URLs & release notes when a newer release exists
+    if available {
+        // 2a. Fetch release assets list via github.com/releases/expanded_assets (no API rate limit)
+        if let Ok(assets_resp) = state
+            .http
+            .get(format!("{releases_base}/expanded_assets/{tag}"))
+            .send()
+            .await
+        {
+            if assets_resp.status().is_success() {
+                if let Ok(html) = assets_resp.text().await {
+                    for dl in extract_github_download_hrefs(&html) {
+                        let lower = dl.to_lowercase();
+                        if lower.ends_with("-setup.exe") || lower.ends_with(".msi") {
+                            installer_url = Some(dl);
+                        } else if lower.contains("portable") && lower.ends_with(".zip") {
+                            portable_url = Some(dl);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2b. Best-effort enrichment from api.github.com for release notes & published date (never fails update check on 403)
+        if let Ok(api_resp) = state
+            .http
+            .get(format!(
+                "https://api.github.com/repos/tenebrae5/b24-alt/releases/tags/{tag}"
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            if api_resp.status().is_success() {
+                if let Ok(json) = api_resp.json::<Value>().await {
+                    if let Some(url) = json.get("html_url").and_then(|v| v.as_str()) {
+                        release_url = url.to_string();
+                    }
+                    if let Some(body) = json.get("body").and_then(|v| v.as_str()) {
+                        release_notes = body.to_string();
+                    }
+                    if let Some(pub_at) = json.get("published_at").and_then(|v| v.as_str()) {
+                        published_at = pub_at.to_string();
+                    }
+                    if installer_url.is_none() || portable_url.is_none() {
+                        if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
+                            for asset in assets {
+                                let name = asset
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                let dl = asset
+                                    .get("browser_download_url")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string());
+                                if installer_url.is_none()
+                                    && (name.ends_with("-setup.exe") || name.ends_with(".msi"))
+                                {
+                                    installer_url = dl;
+                                } else if portable_url.is_none()
+                                    && name.contains("portable")
+                                    && name.ends_with(".zip")
+                                {
+                                    portable_url = dl;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

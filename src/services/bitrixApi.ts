@@ -313,8 +313,8 @@ export async function checkGithubUpdate(): Promise<AppUpdateInfo> {
   }
   return {
     available: false,
-    currentVersion: '0.2.0',
-    latestVersion: '0.2.0',
+    currentVersion: '0.2.1',
+    latestVersion: '0.2.1',
     releaseUrl: 'https://github.com/tenebrae5/b24-alt/releases',
     releaseNotes: '',
     installerUrl: null,

@@ -9,6 +9,8 @@ interface MessageTextProps {
   onNavigateContext?: (dialogId: string, messageId?: number) => void;
   onNavigateUser?: (userId: string, label: string) => void;
   onOpenTask?: (taskId: string) => void;
+  inlineMeta?: React.ReactNode;
+  inlineMetaWidth?: number;
 }
 
 const CodeBlock: React.FC<{ text: string; lang?: string }> = ({ text, lang }) => {
@@ -43,10 +45,12 @@ function renderNodes(
   keyPrefix = '',
   onNavigateContext?: (dialogId: string, messageId?: number) => void,
   onNavigateUser?: (userId: string, label: string) => void,
-  onOpenTask?: (taskId: string) => void
+  onOpenTask?: (taskId: string) => void,
+  trailingSpacer?: React.ReactNode
 ): React.ReactNode {
   return nodes.map((node, idx) => {
     const key = `${keyPrefix}-${idx}`;
+    const isLastTopNode = Boolean(trailingSpacer) && idx === nodes.length - 1;
     switch (node.type) {
       case 'text':
         return <React.Fragment key={key}>{node.text}</React.Fragment>;
@@ -110,6 +114,7 @@ function renderNodes(
                   onNavigateUser,
                   onOpenTask
                 )}
+                {isLastTopNode && itemIdx === node.items.length - 1 ? trailingSpacer : null}
               </li>
             ))}
           </ListTag>
@@ -189,11 +194,48 @@ export const MessageText: React.FC<MessageTextProps> = ({
   onNavigateContext,
   onNavigateUser,
   onOpenTask,
+  inlineMeta,
+  inlineMetaWidth,
 }) => {
   const nodes = React.useMemo(() => parseBitrixMessage(text), [text]);
+  const lastNode = nodes[nodes.length - 1];
+  const canInlineTail = Boolean(
+    inlineMeta &&
+      inlineMetaWidth &&
+      lastNode &&
+      lastNode.type !== 'codeblock' &&
+      lastNode.type !== 'quote' &&
+      lastNode.type !== 'heading'
+  );
+  const trailingSpacer = canInlineTail ? (
+    <span
+      className="msg-meta-spacer"
+      style={{ width: inlineMetaWidth }}
+      aria-hidden="true"
+    />
+  ) : null;
+  const spacerInList = canInlineTail && lastNode?.type === 'list';
+
   return (
-    <div className="msg-body">
-      {renderNodes(nodes, myUserId, '', onNavigateContext, onNavigateUser, onOpenTask)}
-    </div>
+    <>
+      <div className="msg-body">
+        {renderNodes(
+          nodes,
+          myUserId,
+          '',
+          onNavigateContext,
+          onNavigateUser,
+          onOpenTask,
+          spacerInList ? trailingSpacer : undefined
+        )}
+        {!spacerInList ? trailingSpacer : null}
+      </div>
+      {inlineMeta &&
+        (canInlineTail ? (
+          <div className="msg-meta tail">{inlineMeta}</div>
+        ) : (
+          <div className="msg-meta">{inlineMeta}</div>
+        ))}
+    </>
   );
 };

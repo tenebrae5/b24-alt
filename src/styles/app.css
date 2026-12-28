@@ -14,6 +14,9 @@
   --glass-border: rgba(255, 255, 255, 0.11);
   --bg-input: #141a26;
   --bg-code: #0a0d12;
+  --bg-code-glass: rgba(10, 13, 18, 0.48);
+  --bg-inline-code: rgba(255, 255, 255, 0.08);
+  --border-inline-code: rgba(255, 255, 255, 0.12);
   --bg-quote: rgba(59, 130, 246, 0.12);
 
   --border: #222a3a;
@@ -54,6 +57,9 @@
   --glass-border: rgba(15, 23, 42, 0.12);
   --bg-input: #ffffff;
   --bg-code: #eef2f7;
+  --bg-code-glass: rgba(15, 23, 42, 0.05);
+  --bg-inline-code: rgba(15, 23, 42, 0.07);
+  --border-inline-code: rgba(15, 23, 42, 0.1);
   --bg-quote: rgba(37, 99, 235, 0.08);
 
   --border: #dde3ee;
@@ -868,6 +874,23 @@ button {
   flex-shrink: 0;
 }
 
+.msg-meta.tail {
+  position: absolute;
+  right: 11px;
+  bottom: 7px;
+  margin-top: 0;
+  white-space: nowrap;
+  line-height: 1;
+}
+
+.msg-meta-spacer {
+  display: inline-block;
+  height: 1px;
+  vertical-align: bottom;
+  pointer-events: none;
+  user-select: none;
+}
+
 .msg-meta.overlay {
   position: absolute;
   right: 8px;
@@ -1155,8 +1178,8 @@ button {
 .md-inline-code {
   padding: 1px 6px;
   border-radius: 5px;
-  background: var(--bg-code);
-  border: 1px solid var(--border);
+  background: var(--bg-inline-code);
+  border: 1px solid var(--border-inline-code);
   font-family: 'Cascadia Code', Consolas, monospace;
   font-size: 12.5px;
   color: var(--text-primary);
@@ -1168,6 +1191,11 @@ button {
   border: 1px solid var(--border-strong);
   background: var(--bg-code);
   overflow: hidden;
+}
+
+[data-glass='on'] .md-codeblock {
+  background: var(--bg-code-glass);
+  border-color: var(--glass-border);
 }
 
 .md-codeblock-bar {

@@ -1212,6 +1212,47 @@ export const ChatView: React.FC<ChatViewProps> = ({
               ? stripBbCode(repliedMsg.text) || '[Вложение]'
               : '';
             const hasAttaches = Array.isArray(msg.params?.ATTACH) && msg.params.ATTACH.length > 0;
+            const hasReadTick = Boolean(isOwn && msg.id > 0 && !msg.pending && !msg.failed);
+            const canInlineMeta = Boolean(
+              !hasThreadButton &&
+                !hasMediaFiles &&
+                nonImageFiles.length === 0 &&
+                !hasAttaches &&
+                msg.text &&
+                !hideOverlayMeta
+            );
+            const inlineMetaWidth =
+              46 +
+              (hasReadTick ? 20 : 0) +
+              (msg.params?.IS_EDITED === 'Y' ? 30 : 0) +
+              (msg.pending ? 64 : 0) +
+              (msg.failed ? 44 : 0);
+
+            const metaInner = (
+              <>
+                {msg.params?.IS_EDITED === 'Y' && <span>изм.</span>}
+                {msg.pending && <span>отправка...</span>}
+                {msg.failed && <span style={{ color: 'var(--danger)' }}>ошибка</span>}
+                <span>{formatMessageTime(msg.date)}</span>
+                {hasReadTick && (
+                  <button
+                    type="button"
+                    className={`msg-read-tick${viewedByOthers[msg.id] ? ' read' : ''}`}
+                    title={
+                      viewedByOthers[msg.id]
+                        ? 'Прочитано (нажмите, чтобы посмотреть кем)'
+                        : 'Доставлено (ещё не прочитано)'
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleOpenViewers(msg.id);
+                    }}
+                  >
+                    {viewedByOthers[msg.id] ? <CheckCheck size={14} /> : <Check size={13} />}
+                  </button>
+                )}
+              </>
+            );
 
             return (
               <React.Fragment key={msg.id}>
@@ -1314,6 +1355,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           onNavigateContext={handleContextNavigation}
                           onNavigateUser={handleUserNavigation}
                           onOpenTask={onOpenTask}
+                          inlineMeta={canInlineMeta ? metaInner : undefined}
+                          inlineMetaWidth={canInlineMeta ? inlineMetaWidth : undefined}
                         />
                       ) : attachedFiles.length === 0 && !hasAttaches ? (
                         <div className="msg-body" style={{ color: 'var(--text-muted)' }}>
@@ -1414,64 +1457,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             )}
                           </button>
 
-                          {!hideOverlayMeta && (
-                            <div className="msg-meta inline">
-                              {msg.params?.IS_EDITED === 'Y' && <span>изм.</span>}
-                              {msg.pending && <span>отправка...</span>}
-                              {msg.failed && <span style={{ color: 'var(--danger)' }}>ошибка</span>}
-                              <span>{formatMessageTime(msg.date)}</span>
-                              {isOwn && msg.id > 0 && !msg.pending && !msg.failed && (
-                                <button
-                                  type="button"
-                                  className={`msg-read-tick${viewedByOthers[msg.id] ? ' read' : ''}`}
-                                  title={
-                                    viewedByOthers[msg.id]
-                                      ? 'Прочитано (нажмите, чтобы посмотреть кем)'
-                                      : 'Доставлено (ещё не прочитано)'
-                                  }
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleOpenViewers(msg.id);
-                                  }}
-                                >
-                                  {viewedByOthers[msg.id] ? (
-                                    <CheckCheck size={14} />
-                                  ) : (
-                                    <Check size={13} />
-                                  )}
-                                </button>
-                              )}
-                            </div>
-                          )}
+                          {!hideOverlayMeta && <div className="msg-meta inline">{metaInner}</div>}
                         </div>
                       ) : (
-                        !hideOverlayMeta && (
+                        !hideOverlayMeta &&
+                        !canInlineMeta && (
                           <div className={`msg-meta${isPureImage ? ' overlay' : ''}`}>
-                            {msg.params?.IS_EDITED === 'Y' && <span>изм.</span>}
-                            {msg.pending && <span>отправка...</span>}
-                            {msg.failed && <span style={{ color: 'var(--danger)' }}>ошибка</span>}
-                            <span>{formatMessageTime(msg.date)}</span>
-                            {isOwn && msg.id > 0 && !msg.pending && !msg.failed && (
-                              <button
-                                type="button"
-                                className={`msg-read-tick${viewedByOthers[msg.id] ? ' read' : ''}`}
-                                title={
-                                  viewedByOthers[msg.id]
-                                    ? 'Прочитано (нажмите, чтобы посмотреть кем)'
-                                    : 'Доставлено (ещё не прочитано)'
-                                }
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleOpenViewers(msg.id);
-                                }}
-                              >
-                                {viewedByOthers[msg.id] ? (
-                                  <CheckCheck size={14} />
-                                ) : (
-                                  <Check size={13} />
-                                )}
-                              </button>
-                            )}
+                            {metaInner}
                           </div>
                         )
                       )}
