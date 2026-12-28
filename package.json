@@ -1,7 +1,7 @@
 {
   "name": "b24-alt",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Быстрый альтернативный десктоп-клиент для чатов и задач Bitrix24 на Tauri v2",
   "type": "module",
   "scripts": {

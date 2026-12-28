@@ -1,6 +1,6 @@
 [package]
 name = "b24-alt"
-version = "0.2.1"
+version = "0.2.2"
 description = "Быстрый альтернативный клиент для чатов и задач Bitrix24"
 authors = ["b24-alt"]
 edition = "2021"

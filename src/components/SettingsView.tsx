@@ -505,7 +505,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <h3>Обновления</h3>
         <div className="setting-row">
           <div>
-            <strong>B24 Alt v{updateInfo?.currentVersion || '0.2.1'}</strong>
+            <strong>B24 Alt v{updateInfo?.currentVersion || '0.2.2'}</strong>
             <div className="setting-desc">
               {updateInfo?.available
                 ? `Доступна новая версия v${updateInfo.latestVersion}!`

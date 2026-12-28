@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  Camera,
   Check,
   CheckCheck,
   Copy,
@@ -12,8 +13,10 @@ import {
   Quote,
   RefreshCw,
   Reply,
+  Search,
   SmilePlus,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -21,6 +24,8 @@ import {
   deleteMessage,
   deleteMessageReaction,
   getBitrixFileDownloadUrl,
+  getChatDialogInfo,
+  getChatMembers,
   getChatReactionsV2,
   getCommentInfoForMessages,
   getDialogMessages,
@@ -31,7 +36,11 @@ import {
   resolveBitrixUrl,
   sendChatFiles,
   sendMessage,
+  updateChatAvatar,
+  updateChatTitle,
   updateMessage,
+  type ChatDialogInfo,
+  type ChatMemberItem,
   type MessageViewerItem,
   type OutgoingChatFile,
 } from '../services/bitrixApi';
@@ -197,6 +206,35 @@ function extractNumericChatId(dialogId: string): number {
   return 0;
 }
 
+async function prepareChatAvatarBase64(
+  file: File
+): Promise<{ previewUrl: string; base64: string }> {
+  const objUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Не удалось прочитать изображение'));
+      el.src = objUrl;
+    });
+    const maxDim = 800;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const w = Math.max(1, Math.round(img.width * scale));
+    const h = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas недоступен');
+    ctx.drawImage(img, 0, 0, w, h);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+    const base64 = dataUrl.split(',')[1] || '';
+    return { previewUrl: dataUrl, base64 };
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
 export const ChatView: React.FC<ChatViewProps> = ({
   dialogId,
   title,
@@ -248,6 +286,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
     viewers: MessageViewerItem[];
     error?: string;
   } | null>(null);
+  const [membersModal, setMembersModal] = useState<{
+    loading: boolean;
+    loadingMore: boolean;
+    members: ChatMemberItem[];
+    totalCount: number;
+    hasMore: boolean;
+    ownerId: number;
+    managerIds: number[];
+    search: string;
+    error?: string;
+  } | null>(null);
   const [pickerMsgId, setPickerMsgId] = useState<number | null>(null);
   const [chatIdNum, setChatIdNum] = useState<number>(
     () => initialSnap?.chatId || extractNumericChatId(dialogId)
@@ -276,6 +325,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [playingVideoMsgIds, setPlayingVideoMsgIds] = useState<Record<number, boolean>>({});
   const [highlightedMsgId, setHighlightedMsgId] = useState<number | null>(null);
   const [peerUser, setPeerUser] = useState<ChatUser | null>(null);
+  const [chatDialogInfo, setChatDialogInfo] = useState<ChatDialogInfo | null>(null);
+  const [editChatModal, setEditChatModal] = useState<{
+    title: string;
+    pendingAvatarPreview: string | null;
+    pendingAvatarBase64: string | null;
+    saving: boolean;
+    error: string;
+  } | null>(null);
+  const chatAvatarInputRef = useRef<HTMLInputElement | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const innerRef = useRef<HTMLDivElement | null>(null);
@@ -516,6 +574,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setEditTarget(null);
     setPickerMsgId(null);
     setViewersModal(null);
+    setMembersModal(null);
+    setEditChatModal(null);
     stickToBottomRef.current = true;
     lastReadIdRef.current = 0;
 
@@ -637,6 +697,21 @@ export const ChatView: React.FC<ChatViewProps> = ({
     };
   }, [dialogId, isPersonalDialog]);
 
+  // Load group chat details & edit permissions (manage_ui / owner / manager)
+  useEffect(() => {
+    if (isPersonalDialog || hideHeader || !dialogId.startsWith('chat')) {
+      setChatDialogInfo(null);
+      return;
+    }
+    let cancelled = false;
+    void getChatDialogInfo(dialogId, myUserId).then((info) => {
+      if (!cancelled) setChatDialogInfo(info);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [dialogId, isPersonalDialog, hideHeader, myUserId]);
+
   const jumpToMessageInCurrentChat = useCallback(
     async (msgId: number) => {
       const tryScroll = (): boolean => {
@@ -718,14 +793,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
     [onOpenUserProfile, onNavigateInternal, portalOrigin]
   );
 
-  // Close reaction picker, viewers modal & message context menu on Escape or click outside
+  // Close reaction picker, modals & message context menu on Escape or click outside
   useEffect(() => {
-    if (pickerMsgId === null && !msgContextMenu && !viewersModal) return;
+    if (pickerMsgId === null && !msgContextMenu && !viewersModal && !membersModal && !editChatModal)
+      return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setPickerMsgId(null);
         setMsgContextMenu(null);
         setViewersModal(null);
+        setMembersModal(null);
+        setEditChatModal((prev) => (prev?.saving ? prev : null));
       }
     };
     const onClick = () => {
@@ -737,7 +815,171 @@ export const ChatView: React.FC<ChatViewProps> = ({
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('click', onClick);
     };
-  }, [pickerMsgId, msgContextMenu, viewersModal]);
+  }, [pickerMsgId, msgContextMenu, viewersModal, membersModal, editChatModal]);
+
+  const handleOpenEditChat = useCallback(() => {
+    setEditChatModal({
+      title: chatDialogInfo?.name || title,
+      pendingAvatarPreview: null,
+      pendingAvatarBase64: null,
+      saving: false,
+      error: '',
+    });
+  }, [chatDialogInfo?.name, title]);
+
+  const handleChatAvatarFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setEditChatModal((prev) =>
+        prev ? { ...prev, error: 'Выберите файл изображения (PNG, JPG, WebP)' } : null
+      );
+      return;
+    }
+    try {
+      const { previewUrl, base64 } = await prepareChatAvatarBase64(file);
+      setEditChatModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              pendingAvatarPreview: previewUrl,
+              pendingAvatarBase64: base64,
+              error: '',
+            }
+          : null
+      );
+    } catch (err) {
+      setEditChatModal((prev) =>
+        prev
+          ? { ...prev, error: err instanceof Error ? err.message : String(err) }
+          : null
+      );
+    }
+  };
+
+  const handleSaveEditChat = async () => {
+    if (!editChatModal || editChatModal.saving) return;
+    const nextTitle = editChatModal.title.trim();
+    const currentTitle = (chatDialogInfo?.name || title).trim();
+    const titleChanged = Boolean(nextTitle && nextTitle !== currentTitle);
+    const avatarChanged = Boolean(editChatModal.pendingAvatarBase64);
+
+    if (!nextTitle) {
+      setEditChatModal((prev) =>
+        prev ? { ...prev, error: 'Название чата не может быть пустым' } : null
+      );
+      return;
+    }
+    if (!titleChanged && !avatarChanged) {
+      setEditChatModal(null);
+      return;
+    }
+
+    setEditChatModal((prev) => (prev ? { ...prev, saving: true, error: '' } : null));
+    const effectiveChatId = chatDialogInfo?.id || chatIdNum;
+    try {
+      if (titleChanged) {
+        await updateChatTitle(effectiveChatId, dialogId, nextTitle);
+      }
+      if (avatarChanged && editChatModal.pendingAvatarBase64) {
+        await updateChatAvatar(effectiveChatId, dialogId, editChatModal.pendingAvatarBase64);
+      }
+      const freshInfo = await getChatDialogInfo(dialogId, myUserId);
+      if (freshInfo) {
+        setChatDialogInfo(freshInfo);
+      } else if (titleChanged) {
+        setChatDialogInfo((prev) => (prev ? { ...prev, name: nextTitle } : prev));
+      }
+      onMessageSentRef.current?.();
+      void fetchLatestRef.current(true);
+      setEditChatModal(null);
+    } catch (err) {
+      setEditChatModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              saving: false,
+              error: err instanceof Error ? err.message : String(err),
+            }
+          : null
+      );
+    }
+  };
+
+  const handleOpenMembers = useCallback(async () => {
+    setMembersModal({
+      loading: true,
+      loadingMore: false,
+      members: [],
+      totalCount: 0,
+      hasMore: false,
+      ownerId: 0,
+      managerIds: [],
+      search: '',
+    });
+    try {
+      const res = await getChatMembers(dialogId, chatIdNum, 0, 50);
+      setMembersModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              loading: false,
+              members: res.members,
+              totalCount: res.totalCount,
+              hasMore: res.hasMore,
+              ownerId: res.ownerId,
+              managerIds: res.managerIds,
+            }
+          : null
+      );
+    } catch (err) {
+      setMembersModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              loading: false,
+              error: err instanceof Error ? err.message : String(err),
+            }
+          : null
+      );
+    }
+  }, [dialogId, chatIdNum]);
+
+  const handleLoadMoreMembers = useCallback(async () => {
+    if (!membersModal || membersModal.loadingMore || !membersModal.hasMore) return;
+    const offset = membersModal.members.length;
+    setMembersModal((prev) => (prev ? { ...prev, loadingMore: true } : null));
+    try {
+      const res = await getChatMembers(dialogId, chatIdNum, offset, 50);
+      setMembersModal((prev) => {
+        if (!prev) return null;
+        const managerSet = new Set(prev.managerIds);
+        const existing = new Set(prev.members.map((m) => m.id));
+        const extra = res.members
+          .filter((m) => !existing.has(m.id))
+          .map((m) => ({
+            ...m,
+            role:
+              m.id === prev.ownerId
+                ? ('owner' as const)
+                : managerSet.has(m.id)
+                  ? ('manager' as const)
+                  : m.role,
+          }));
+        const merged = [...prev.members, ...extra];
+        return {
+          ...prev,
+          loadingMore: false,
+          members: merged,
+          totalCount: Math.max(prev.totalCount, res.totalCount, merged.length),
+          hasMore: res.hasMore,
+        };
+      });
+    } catch {
+      setMembersModal((prev) => (prev ? { ...prev, loadingMore: false } : null));
+    }
+  }, [dialogId, chatIdNum, membersModal]);
 
   const handleOpenViewers = useCallback(async (messageId: number) => {
     setMsgContextMenu(null);
@@ -1044,26 +1286,39 @@ export const ChatView: React.FC<ChatViewProps> = ({
   }, [additionalMessages, messages]);
 
   const resolvedPeer = isPersonalDialog ? peerUser || users[Number(dialogId)] || null : null;
-  const headerTitle = resolvedPeer?.name || title;
-  const headerAvatarUrl = resolvedPeer?.avatar || avatarUrl;
-  const headerAvatarColor = resolvedPeer?.color || avatarColor;
+  const headerTitle = isPersonalDialog
+    ? resolvedPeer?.name || title
+    : chatDialogInfo?.name || title;
+  const headerAvatarUrl = isPersonalDialog
+    ? resolvedPeer?.avatar || avatarUrl
+    : chatDialogInfo?.avatar || avatarUrl;
+  const headerAvatarColor = isPersonalDialog
+    ? resolvedPeer?.color || avatarColor
+    : chatDialogInfo?.color || avatarColor;
   const headerSubtitle = isPersonalDialog
     ? resolvedPeer?.work_position || (subtitle && subtitle !== 'Личный диалог' ? subtitle : 'Личный диалог')
     : subtitle;
   const peerStatus = isPersonalDialog ? formatPeerOnlineStatus(resolvedPeer) : null;
+  const canEditChat = Boolean(!isPersonalDialog && chatDialogInfo?.canManageUi);
 
   return (
     <div className="chat-pane">
       {!hideHeader && (
         <div className="chat-header">
           <div
-            className={`chat-header-info${isPersonalDialog && onOpenUserProfile ? ' clickable' : ''}`}
+            className={`chat-header-info${
+              (isPersonalDialog && onOpenUserProfile) || !isPersonalDialog ? ' clickable' : ''
+            }`}
             onClick={() => {
               if (isPersonalDialog && onOpenUserProfile) {
                 onOpenUserProfile(Number(dialogId));
+              } else if (!isPersonalDialog) {
+                void handleOpenMembers();
               }
             }}
-            title={isPersonalDialog ? 'Открыть карточку сотрудника' : undefined}
+            title={
+              isPersonalDialog ? 'Открыть карточку сотрудника' : 'Показать участников чата'
+            }
           >
             <Avatar
               name={headerTitle}
@@ -1086,6 +1341,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
 
           <div className="chat-header-actions">
+            {!isPersonalDialog && (
+              <button
+                className="icon-btn"
+                onClick={() => void handleOpenMembers()}
+                title="Список участников чата"
+              >
+                <Users size={15} /> Участники
+              </button>
+            )}
+            {canEditChat && (
+              <button
+                className="icon-btn"
+                onClick={handleOpenEditChat}
+                title="Редактировать название и аватарку чата"
+              >
+                <Pencil size={14} />
+              </button>
+            )}
             <button
               className="icon-btn"
               onClick={() => void handleMarkReadNow()}
@@ -1696,6 +1969,297 @@ export const ChatView: React.FC<ChatViewProps> = ({
           )}
         </div>
       )}
+      {editChatModal && (
+        <div
+          className="profile-modal-overlay"
+          onClick={() => {
+            if (!editChatModal.saving) setEditChatModal(null);
+          }}
+        >
+          <div className="profile-modal viewers-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="profile-modal-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Pencil size={16} style={{ color: 'var(--accent)' }} />
+                <h2 className="profile-modal-title" style={{ fontSize: 15.5 }}>
+                  Редактирование чата
+                </h2>
+              </div>
+              <button
+                className="icon-btn"
+                disabled={editChatModal.saving}
+                onClick={() => setEditChatModal(null)}
+                title="Закрыть (Esc)"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="profile-modal-body" style={{ padding: '16px 18px 18px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 16 }}>
+                <Avatar
+                  name={editChatModal.title || headerTitle}
+                  url={editChatModal.pendingAvatarPreview || headerAvatarUrl}
+                  color={headerAvatarColor}
+                  size={68}
+                  portalOrigin={portalOrigin}
+                />
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1, minWidth: 0 }}>
+                  <input
+                    ref={chatAvatarInputRef}
+                    type="file"
+                    accept="image/*"
+                    style={{ display: 'none' }}
+                    onChange={(e) => void handleChatAvatarFileChange(e)}
+                  />
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      disabled={editChatModal.saving}
+                      onClick={() => chatAvatarInputRef.current?.click()}
+                    >
+                      <Camera size={14} /> Выбрать аватарку
+                    </button>
+                    {editChatModal.pendingAvatarPreview && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        disabled={editChatModal.saving}
+                        onClick={() =>
+                          setEditChatModal((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  pendingAvatarPreview: null,
+                                  pendingAvatarBase64: null,
+                                }
+                              : null
+                          )
+                        }
+                      >
+                        Сбросить выбор
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    {editChatModal.pendingAvatarPreview
+                      ? 'Новое фото выбрано — нажмите «Сохранить»'
+                      : 'PNG, JPG или WebP (автоматически сжимается до 800px)'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="tc-edit-field" style={{ marginBottom: 14 }}>
+                <label className="tc-edit-label">Название чата</label>
+                <input
+                  className="tc-input"
+                  value={editChatModal.title}
+                  maxLength={255}
+                  disabled={editChatModal.saving}
+                  placeholder="Введите название чата..."
+                  onChange={(e) =>
+                    setEditChatModal((prev) =>
+                      prev ? { ...prev, title: e.target.value, error: '' } : null
+                    )
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !editChatModal.saving) {
+                      e.preventDefault();
+                      void handleSaveEditChat();
+                    }
+                  }}
+                />
+              </div>
+
+              {editChatModal.error && (
+                <div className="alert-error" style={{ marginBottom: 12 }}>
+                  {editChatModal.error}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  disabled={editChatModal.saving}
+                  onClick={() => setEditChatModal(null)}
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn primary"
+                  disabled={editChatModal.saving || !editChatModal.title.trim()}
+                  onClick={() => void handleSaveEditChat()}
+                >
+                  {editChatModal.saving ? (
+                    <>
+                      <Loader2 size={14} className="spin" /> Сохранение...
+                    </>
+                  ) : (
+                    'Сохранить'
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {membersModal && (
+        <div className="profile-modal-overlay" onClick={() => setMembersModal(null)}>
+          <div className="profile-modal viewers-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="profile-modal-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Users size={17} style={{ color: 'var(--accent)' }} />
+                <h2 className="profile-modal-title" style={{ fontSize: 15.5 }}>
+                  Участники чата
+                  {!membersModal.loading
+                    ? ` (${membersModal.totalCount || membersModal.members.length})`
+                    : ''}
+                </h2>
+              </div>
+              <button
+                className="icon-btn"
+                onClick={() => setMembersModal(null)}
+                title="Закрыть (Esc)"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="profile-modal-body" style={{ padding: '12px 16px 16px' }}>
+              {membersModal.loading ? (
+                <div
+                  className="list-empty"
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, padding: 20 }}
+                >
+                  <Loader2 size={16} className="spin" /> Загружаю участников...
+                </div>
+              ) : membersModal.error ? (
+                <div className="alert-error" style={{ marginTop: 0 }}>
+                  {membersModal.error}
+                </div>
+              ) : membersModal.members.length === 0 ? (
+                <div className="list-empty" style={{ padding: 20 }}>
+                  Список участников пуст.
+                </div>
+              ) : (
+                <>
+                  {membersModal.members.length > 6 && (
+                    <div className="search-box" style={{ marginBottom: 10 }}>
+                      <Search size={14} />
+                      <input
+                        className="search-input"
+                        placeholder="Поиск участника по имени или должности..."
+                        value={membersModal.search}
+                        onChange={(e) =>
+                          setMembersModal((prev) =>
+                            prev ? { ...prev, search: e.target.value } : null
+                          )
+                        }
+                      />
+                    </div>
+                  )}
+
+                  {(() => {
+                    const q = membersModal.search.trim().toLowerCase();
+                    const filtered = q
+                      ? membersModal.members.filter(
+                          (m) =>
+                            m.name.toLowerCase().includes(q) ||
+                            m.workPosition.toLowerCase().includes(q)
+                        )
+                      : membersModal.members;
+
+                    if (filtered.length === 0) {
+                      return (
+                        <div className="list-empty" style={{ padding: 18 }}>
+                          Никого не найдено по запросу «{membersModal.search}».
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div className="viewers-list">
+                        {filtered.map((m) => {
+                          const isOnline =
+                            m.status === 'online' ||
+                            (m.lastActivityDate
+                              ? Date.now() - new Date(m.lastActivityDate).getTime() < 5 * 60 * 1000
+                              : false);
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              className="viewer-row"
+                              onClick={() => {
+                                setMembersModal(null);
+                                onOpenUserProfile?.(m.id);
+                              }}
+                            >
+                              <Avatar
+                                name={m.name}
+                                url={m.avatar}
+                                color={m.color}
+                                size={34}
+                                portalOrigin={portalOrigin}
+                              />
+                              <div className="org-person-text" style={{ flex: 1 }}>
+                                <div
+                                  className="org-person-name"
+                                  style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+                                >
+                                  <span>{m.name}</span>
+                                  {m.role === 'owner' && (
+                                    <span className="kind-tag" style={{ color: 'var(--accent)' }}>
+                                      Владелец
+                                    </span>
+                                  )}
+                                  {m.role === 'manager' && (
+                                    <span className="kind-tag">Админ</span>
+                                  )}
+                                </div>
+                                {m.workPosition && (
+                                  <div className="org-person-pos">{m.workPosition}</div>
+                                )}
+                              </div>
+                              {isOnline && (
+                                <span className="peer-status online" style={{ flexShrink: 0 }}>
+                                  в сети
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+
+                  {membersModal.hasMore && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ width: '100%', justifyContent: 'center', marginTop: 10 }}
+                      disabled={membersModal.loadingMore}
+                      onClick={() => void handleLoadMoreMembers()}
+                    >
+                      {membersModal.loadingMore ? (
+                        <>
+                          <Loader2 size={14} className="spin" /> Загрузка...
+                        </>
+                      ) : (
+                        `Загрузить ещё (показано ${membersModal.members.length} из ${membersModal.totalCount})`
+                      )}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {viewersModal && (
         <div className="profile-modal-overlay" onClick={() => setViewersModal(null)}>
           <div className="profile-modal viewers-modal" onClick={(e) => e.stopPropagation()}>

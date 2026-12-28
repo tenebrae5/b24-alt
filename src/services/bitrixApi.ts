@@ -313,8 +313,8 @@ export async function checkGithubUpdate(): Promise<AppUpdateInfo> {
   }
   return {
     available: false,
-    currentVersion: '0.2.1',
-    latestVersion: '0.2.1',
+    currentVersion: '0.2.2',
+    latestVersion: '0.2.2',
     releaseUrl: 'https://github.com/tenebrae5/b24-alt/releases',
     releaseNotes: '',
     installerUrl: null,
@@ -745,6 +745,278 @@ export async function getMessageViewers(
   return {
     viewers,
     hasNextPage: Boolean(res.result?.hasNextPage),
+  };
+}
+
+export interface ChatDialogInfo {
+  id: number;
+  name: string;
+  avatar?: string;
+  color?: string;
+  ownerId: number;
+  managerIds: number[];
+  userCounter: number;
+  entityType: string;
+  canManageUi: boolean;
+}
+
+export async function getChatDialogInfo(
+  dialogId: string,
+  myUserId: string
+): Promise<ChatDialogInfo | null> {
+  if (!dialogId || !dialogId.startsWith('chat')) return null;
+  try {
+    const res = await bitrixCall<{
+      id?: number | string;
+      name?: string;
+      title?: string;
+      avatar?: string;
+      color?: string;
+      owner?: number | string;
+      manager_list?: Array<number | string>;
+      user_counter?: number | string;
+      entity_type?: string;
+      role?: string;
+      permissions?: Record<string, unknown>;
+    }>('im.dialog.get', { DIALOG_ID: dialogId });
+
+    const d = res.result;
+    if (!d) return null;
+
+    const id = Number(d.id || dialogId.slice(4) || 0);
+    const ownerId = Number(d.owner || 0);
+    const managerIds = Array.isArray(d.manager_list)
+      ? d.manager_list.map((v) => Number(v)).filter((n) => !Number.isNaN(n) && n > 0)
+      : [];
+    const entityType = String(d.entity_type || '').toUpperCase();
+    const myIdNum = Number(myUserId || 0);
+    const role = String(d.role || '').toLowerCase();
+    const isOwner = (ownerId > 0 && ownerId === myIdNum) || role === 'owner';
+    const isManager = isOwner || managerIds.includes(myIdNum) || role === 'manager';
+
+    const perms = d.permissions && typeof d.permissions === 'object' ? d.permissions : null;
+    const manageUi = String(perms?.manage_ui || perms?.manageUi || '').toLowerCase();
+
+    const blockedEntityTypes = new Set([
+      'TASKS_TASK',
+      'COMMENT',
+      'LINES',
+      'LIVECHAT',
+      'SUPPORT24_QUESTION',
+      'CRM',
+    ]);
+    let canManageUi = false;
+    if (!blockedEntityTypes.has(entityType) && id > 0) {
+      if (manageUi === 'all' || manageUi === 'member') {
+        canManageUi = true;
+      } else if (manageUi === 'manager') {
+        canManageUi = isManager;
+      } else if (manageUi === 'owner') {
+        canManageUi = isOwner;
+      } else if (manageUi === 'none') {
+        canManageUi = false;
+      } else {
+        canManageUi = isManager;
+      }
+    }
+
+    return {
+      id,
+      name: String(d.name || d.title || ''),
+      avatar: typeof d.avatar === 'string' && d.avatar ? d.avatar : undefined,
+      color: typeof d.color === 'string' && d.color ? d.color : undefined,
+      ownerId,
+      managerIds,
+      userCounter: Number(d.user_counter || 0),
+      entityType,
+      canManageUi,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function updateChatTitle(
+  chatId: number,
+  dialogId: string,
+  title: string
+): Promise<void> {
+  const cleanTitle = title.trim();
+  if (!cleanTitle) throw new Error('Название чата не может быть пустым');
+  const params: Record<string, unknown> = { TITLE: cleanTitle };
+  if (chatId > 0) params.CHAT_ID = chatId;
+  else params.DIALOG_ID = dialogId;
+  await bitrixCall('im.chat.updateTitle', params);
+}
+
+export async function updateChatAvatar(
+  chatId: number,
+  dialogId: string,
+  base64: string
+): Promise<void> {
+  if (!base64) throw new Error('Не удалось подготовить изображение');
+  const params: Record<string, unknown> = { AVATAR: base64 };
+  if (chatId > 0) params.CHAT_ID = chatId;
+  else params.DIALOG_ID = dialogId;
+  await bitrixCall('im.chat.updateAvatar', params);
+}
+
+export interface ChatMemberItem {
+  id: number;
+  name: string;
+  workPosition: string;
+  avatar?: string;
+  color?: string;
+  status?: string;
+  lastActivityDate?: string;
+  role: 'owner' | 'manager' | 'member';
+}
+
+function normalizeRawChatMember(
+  u: Record<string, unknown>,
+  ownerId: number,
+  managerSet: Set<number>
+): ChatMemberItem | null {
+  const id = Number(u?.id || u?.ID || 0);
+  if (!id || Number.isNaN(id)) return null;
+  const rawName = String(
+    u?.name ||
+      `${String(u?.first_name || u?.NAME || '')} ${String(u?.last_name || u?.LAST_NAME || '')}`.trim() ||
+      `Пользователь #${id}`
+  ).trim();
+  const role: ChatMemberItem['role'] =
+    id === ownerId ? 'owner' : managerSet.has(id) ? 'manager' : 'member';
+  return {
+    id,
+    name: rawName,
+    workPosition: String(u?.work_position || u?.workPosition || u?.WORK_POSITION || ''),
+    avatar: typeof u?.avatar === 'string' && u.avatar ? u.avatar : undefined,
+    color: typeof u?.color === 'string' && u.color ? u.color : undefined,
+    status: typeof u?.status === 'string' ? u.status : undefined,
+    lastActivityDate: String(u?.last_activity_date || u?.lastActivityDate || ''),
+    role,
+  };
+}
+
+export async function getChatMembers(
+  dialogId: string,
+  chatId?: number,
+  offset = 0,
+  limit = 50
+): Promise<{
+  members: ChatMemberItem[];
+  totalCount: number;
+  hasMore: boolean;
+  ownerId: number;
+  managerIds: number[];
+}> {
+  const resolvedChatId =
+    chatId && chatId > 0
+      ? chatId
+      : dialogId.startsWith('chat')
+        ? Number(dialogId.slice(4)) || 0
+        : 0;
+
+  let ownerId = 0;
+  let managerIds: number[] = [];
+  let totalCount = 0;
+
+  const chatInfoPromise =
+    offset === 0 && dialogId.startsWith('chat')
+      ? bitrixCall<{
+          owner?: number | string;
+          manager_list?: Array<number | string>;
+          user_counter?: number | string;
+        }>('im.dialog.get', { DIALOG_ID: dialogId }).catch(() =>
+          resolvedChatId > 0
+            ? bitrixCall<{
+                owner?: number | string;
+                manager_list?: Array<number | string>;
+                user_counter?: number | string;
+              }>('im.chat.get', { CHAT_ID: resolvedChatId }).catch(() => null)
+            : null
+        )
+      : Promise.resolve(null);
+
+  const usersPromise = bitrixCall<unknown>('im.dialog.users.list', {
+    DIALOG_ID: dialogId,
+    LIMIT: limit,
+    OFFSET: offset,
+  }).catch(() => null);
+
+  const [chatInfoRes, usersRes] = await Promise.all([chatInfoPromise, usersPromise]);
+
+  if (chatInfoRes?.result) {
+    ownerId = Number(chatInfoRes.result.owner || 0);
+    if (Array.isArray(chatInfoRes.result.manager_list)) {
+      managerIds = chatInfoRes.result.manager_list
+        .map((v) => Number(v))
+        .filter((n) => !Number.isNaN(n) && n > 0);
+    }
+    totalCount = Number(chatInfoRes.result.user_counter || 0);
+  }
+
+  const managerSet = new Set(managerIds);
+  let rawList: Array<Record<string, unknown>> = [];
+
+  if (usersRes?.result) {
+    if (Array.isArray(usersRes.result)) {
+      rawList = usersRes.result as Array<Record<string, unknown>>;
+    } else if (typeof usersRes.result === 'object') {
+      rawList = Object.values(usersRes.result as Record<string, unknown>).filter(
+        (v): v is Record<string, unknown> => Boolean(v && typeof v === 'object')
+      );
+    }
+  }
+
+  // Fallback to im.chat.user.list + im.user.list.get if im.dialog.users.list returned nothing
+  if (rawList.length === 0 && offset === 0 && resolvedChatId > 0) {
+    try {
+      const idsRes = await bitrixCall<Array<number | string>>('im.chat.user.list', {
+        CHAT_ID: resolvedChatId,
+      });
+      const allIds = Array.isArray(idsRes.result)
+        ? idsRes.result.map((v) => Number(v)).filter((n) => !Number.isNaN(n) && n > 0)
+        : [];
+      if (allIds.length > 0) {
+        if (!totalCount) totalCount = allIds.length;
+        const detailsRes = await bitrixCall<Record<string, Record<string, unknown>>>(
+          'im.user.list.get',
+          { ID: allIds.slice(0, limit) }
+        );
+        if (detailsRes.result && typeof detailsRes.result === 'object') {
+          rawList = Object.values(detailsRes.result);
+        }
+      }
+    } catch {
+      // ignore fallback failure
+    }
+  }
+
+  const members: ChatMemberItem[] = [];
+  for (const item of rawList) {
+    const parsed = normalizeRawChatMember(item, ownerId, managerSet);
+    if (parsed) members.push(parsed);
+  }
+
+  if (offset === 0) {
+    const roleRank = (r: ChatMemberItem['role']) => (r === 'owner' ? 0 : r === 'manager' ? 1 : 2);
+    members.sort((a, b) => {
+      const rd = roleRank(a.role) - roleRank(b.role);
+      if (rd !== 0) return rd;
+      return a.name.localeCompare(b.name, 'ru');
+    });
+  }
+
+  const effectiveTotal = Math.max(totalCount, offset + members.length);
+  const hasMore = rawList.length >= limit && offset + members.length < effectiveTotal;
+
+  return {
+    members,
+    totalCount: effectiveTotal,
+    hasMore,
+    ownerId,
+    managerIds,
   };
 }
 

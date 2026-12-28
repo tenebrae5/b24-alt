@@ -1172,8 +1172,16 @@ export const App: React.FC = () => {
                             : ''
                         }`
                   }
-                  avatarUrl={selectedDialogItem.avatar?.url || selectedDialogItem.user?.avatar}
-                  avatarColor={selectedDialogItem.avatar?.color || selectedDialogItem.user?.color}
+                  avatarUrl={
+                    selectedDialogItem.type === 'user'
+                      ? selectedDialogItem.avatar?.url || selectedDialogItem.user?.avatar
+                      : selectedDialogItem.avatar?.url
+                  }
+                  avatarColor={
+                    selectedDialogItem.type === 'user'
+                      ? selectedDialogItem.avatar?.color || selectedDialogItem.user?.color
+                      : selectedDialogItem.avatar?.color
+                  }
                   myUserId={profile.ID}
                   portalOrigin={portalOrigin}
                   counters={counters}
