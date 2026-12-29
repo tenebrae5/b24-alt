@@ -1,10 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import {
-  isPermissionGranted,
-  onAction,
-  requestPermission,
-  sendNotification,
-} from '@tauri-apps/plugin-notification';
+import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 
 const isTauriEnv = (): boolean =>
@@ -48,14 +43,13 @@ export async function subscribeNotificationClicks(
   }
 
   try {
-    const listener = await onAction((event) => {
-      void invoke('focus_main_window').catch(() => {});
-      const target = parseTargetFromExtra(event.notification?.extra) || { kind: 'notify' };
+    const unlisten = await listen<unknown>('toast-activated', (event) => {
+      const target = parseTargetFromExtra(event.payload) || { kind: 'notify' };
       activeClickHandler?.(target);
     });
     return () => {
       if (activeClickHandler === handler) activeClickHandler = null;
-      void listener.unregister().catch(() => {});
+      unlisten();
     };
   } catch {
     return () => {
@@ -69,7 +63,9 @@ let audioCtx: AudioContext | null = null;
 export function playNotificationSound(): void {
   try {
     if (!audioCtx) {
-      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!Ctx) return;
       audioCtx = new Ctx();
     }
@@ -97,15 +93,11 @@ export function playNotificationSound(): void {
 }
 
 export async function ensureNotificationPermission(): Promise<boolean> {
+  if (isTauriEnv()) {
+    // Built-in Telegram-style popup window needs no OS toast permission
+    return true;
+  }
   try {
-    if (isTauriEnv()) {
-      let granted = await isPermissionGranted();
-      if (!granted) {
-        const perm = await requestPermission();
-        granted = perm === 'granted';
-      }
-      return granted;
-    }
     if ('Notification' in window) {
       if (Notification.permission === 'granted') return true;
       const perm = await Notification.requestPermission();
@@ -129,14 +121,17 @@ export async function dispatchDesktopNotification(
 
   try {
     if (isTauriEnv()) {
-      const ok = await ensureNotificationPermission();
-      if (ok) {
-        sendNotification({
-          title,
-          body,
-          extra: target ? { ...target } : undefined,
-        });
-      }
+      const now = new Date();
+      const timeText = now.toLocaleTimeString('ru-RU', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      await invoke('push_toast_notification', {
+        title,
+        body,
+        timeText,
+        target: target ?? null,
+      });
       return;
     }
     if ('Notification' in window && Notification.permission === 'granted') {

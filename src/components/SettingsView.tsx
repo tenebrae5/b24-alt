@@ -457,16 +457,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div className="setting-row">
           <div>
-            <strong>Системные уведомления Windows</strong>
+            <strong>Всплывающие уведомления (как в Telegram)</strong>
             <div className="setting-desc">
-              Показывать всплывающие уведомления о новых сообщениях в чатах, задачах и тредах
+              Собственное мини-окно поверх всех программ в правом нижнем углу — не пропадает, пока вы не подвигаете мышкой
             </div>
           </div>
-          <button
-            className={`toggle-switch${config.notificationsEnabled ? ' on' : ''}`}
-            onClick={() => void update({ notificationsEnabled: !config.notificationsEnabled })}
-            aria-label="Включить уведомления"
-          />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => {
+                void dispatchDesktopNotification(
+                  'B24 Alt — Тест уведомлений',
+                  'Мини-окно работает! Пока мышь не двигается, оно остаётся на экране. Клик откроет клиент.',
+                  config.soundEnabled,
+                  { kind: 'notify' }
+                );
+              }}
+            >
+              Тест
+            </button>
+            <button
+              className={`toggle-switch${config.notificationsEnabled ? ' on' : ''}`}
+              onClick={() => void update({ notificationsEnabled: !config.notificationsEnabled })}
+              aria-label="Включить уведомления"
+            />
+          </div>
         </div>
 
         <div className="setting-row">
@@ -563,7 +579,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         <h3>Обновления</h3>
         <div className="setting-row">
           <div>
-            <strong>B24 Alt v{updateInfo?.currentVersion || '0.2.6'}</strong>
+            <strong>B24 Alt v{updateInfo?.currentVersion || '0.2.7'}</strong>
             <div className="setting-desc">
               {updateInfo?.available
                 ? `Доступна новая версия v${updateInfo.latestVersion}!`

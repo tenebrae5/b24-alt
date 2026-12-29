@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capabilities for B24 Alt desktop client",
-  "windows": ["main"],
+  "windows": ["main", "toast-overlay"],
   "permissions": [
     "core:default",
     "core:window:allow-set-title",

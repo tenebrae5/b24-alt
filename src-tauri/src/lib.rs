@@ -4,11 +4,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Position, Size, State,
+    WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,12 +90,38 @@ impl Default for AppConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToastPopupItem {
+    pub id: u64,
+    pub title: String,
+    pub body: String,
+    pub time_text: String,
+    pub arrival_input_tick: u32,
+    pub target: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToastQueueSnapshot {
+    pub items: Vec<ToastPopupItem>,
+    pub theme: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemIdleInfo {
+    pub idle_ms: u64,
+    pub last_input_tick: u32,
+}
+
 struct AppState {
     http: Client,
     config: Mutex<AppConfig>,
     config_path: PathBuf,
     media_cache_dir: PathBuf,
     app_data_dir: PathBuf,
+    toast_queue: Mutex<Vec<ToastPopupItem>>,
 }
 
 fn normalize_webhook(raw: &str) -> Result<String, String> {
@@ -944,6 +975,475 @@ Remove-Item -Path '{extract}' -Recurse -Force
     Err("В релизе на GitHub не найдены файлы для Windows (.exe или portable .zip)".to_string())
 }
 
+const TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
+const TOAST_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
+
+static LAST_TRAY_BADGE: AtomicU64 = AtomicU64::new(u64::MAX);
+static NEXT_TOAST_ID: AtomicU64 = AtomicU64::new(1);
+
+fn query_system_idle_info() -> SystemIdleInfo {
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct LastInputInfo {
+            cb_size: u32,
+            dw_time: u32,
+        }
+        extern "system" {
+            fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
+            fn GetTickCount() -> u32;
+        }
+        unsafe {
+            let mut lii = LastInputInfo {
+                cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+                dw_time: 0,
+            };
+            if GetLastInputInfo(&mut lii) != 0 {
+                let now = GetTickCount();
+                let idle_ms = now.wrapping_sub(lii.dw_time) as u64;
+                return SystemIdleInfo {
+                    idle_ms,
+                    last_input_tick: lii.dw_time,
+                };
+            }
+        }
+    }
+    SystemIdleInfo {
+        idle_ms: 0,
+        last_input_tick: 0,
+    }
+}
+
+fn show_toast_window_no_activate(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        extern "system" {
+            fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
+            fn SetWindowPos(
+                hwnd: isize,
+                hwnd_insert_after: isize,
+                x: i32,
+                y: i32,
+                cx: i32,
+                cy: i32,
+                u_flags: u32,
+            ) -> i32;
+        }
+        const SW_SHOWNOACTIVATE: i32 = 4;
+        const HWND_TOPMOST: isize = -1;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_SHOWWINDOW: u32 = 0x0040;
+
+        if let Ok(hwnd) = window.hwnd() {
+            let raw = hwnd.0 as isize;
+            unsafe {
+                ShowWindow(raw, SW_SHOWNOACTIVATE);
+                SetWindowPos(
+                    raw,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            return;
+        }
+    }
+    let _ = window.show();
+}
+
+fn ensure_toast_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(win) = app.get_webview_window("toast-overlay") {
+        return Some(win);
+    }
+    WebviewWindowBuilder::new(
+        app,
+        "toast-overlay",
+        WebviewUrl::App("index.html?window=toast".into()),
+    )
+    .title("B24 Alt Уведомление")
+    .inner_size(376.0, 118.0)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .focused(false)
+    .visible(false)
+    .build()
+    .ok()
+}
+
+fn layout_and_sync_toast_window(app: &AppHandle, state: &AppState, show_if_non_empty: bool) {
+    let items = state
+        .toast_queue
+        .lock()
+        .map(|q| q.clone())
+        .unwrap_or_default();
+    let theme = state
+        .config
+        .lock()
+        .map(|c| c.theme.clone())
+        .unwrap_or_else(|_| "dark".to_string());
+
+    let Some(win) = ensure_toast_window(app) else {
+        return;
+    };
+
+    if items.is_empty() {
+        let _ = win.emit(
+            "toast-queue-updated",
+            ToastQueueSnapshot {
+                items: Vec::new(),
+                theme,
+            },
+        );
+        let _ = win.hide();
+        return;
+    }
+
+    let count = items.len();
+    let monitor = win
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.current_monitor().ok().flatten());
+    let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+
+    let logical_w = 376.0_f64;
+    let extra_bar = if count >= 2 { 34.0 } else { 0.0 };
+    let logical_h = (count as f64) * 102.0 + extra_bar + 16.0;
+    let phys_w = (logical_w * scale).round() as u32;
+    let phys_h = (logical_h * scale).round() as u32;
+    let margin = (14.0 * scale).round() as i32;
+
+    let _ = win.set_size(Size::Physical(PhysicalSize::new(phys_w, phys_h)));
+    if let Some(m) = monitor {
+        let wa = m.work_area();
+        let x = wa.position.x + wa.size.width as i32 - phys_w as i32 - margin;
+        let y = wa.position.y + wa.size.height as i32 - phys_h as i32 - margin;
+        let _ = win.set_position(Position::Physical(PhysicalPosition::new(x, y)));
+    }
+
+    let _ = win.emit("toast-queue-updated", ToastQueueSnapshot { items, theme });
+
+    if show_if_non_empty {
+        show_toast_window_no_activate(&win);
+    }
+}
+
+#[tauri::command]
+fn get_system_idle_info() -> SystemIdleInfo {
+    query_system_idle_info()
+}
+
+#[tauri::command]
+fn get_toast_queue(state: State<'_, AppState>) -> Result<ToastQueueSnapshot, String> {
+    let items = state
+        .toast_queue
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone();
+    let theme = state
+        .config
+        .lock()
+        .map(|c| c.theme.clone())
+        .unwrap_or_else(|_| "dark".to_string());
+    Ok(ToastQueueSnapshot { items, theme })
+}
+
+#[tauri::command]
+fn push_toast_notification(
+    title: String,
+    body: String,
+    time_text: String,
+    target: Option<Value>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let idle = query_system_idle_info();
+    let id = NEXT_TOAST_ID.fetch_add(1, Ordering::Relaxed);
+    let item = ToastPopupItem {
+        id,
+        title,
+        body,
+        time_text,
+        arrival_input_tick: idle.last_input_tick,
+        target,
+    };
+
+    {
+        let mut queue = state.toast_queue.lock().map_err(|e| e.to_string())?;
+        queue.push(item);
+        if queue.len() > 3 {
+            let excess = queue.len() - 3;
+            queue.drain(0..excess);
+        }
+    }
+
+    layout_and_sync_toast_window(&app, &state, true);
+    Ok(())
+}
+
+#[tauri::command]
+fn dismiss_toast(id: u64, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    {
+        let mut queue = state.toast_queue.lock().map_err(|e| e.to_string())?;
+        queue.retain(|item| item.id != id);
+    }
+    layout_and_sync_toast_window(&app, &state, false);
+    Ok(())
+}
+
+#[tauri::command]
+fn dismiss_all_toasts(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    {
+        let mut queue = state.toast_queue.lock().map_err(|e| e.to_string())?;
+        queue.clear();
+    }
+    layout_and_sync_toast_window(&app, &state, false);
+    Ok(())
+}
+
+#[tauri::command]
+fn activate_toast(id: u64, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let clicked_target = {
+        let mut queue = state.toast_queue.lock().map_err(|e| e.to_string())?;
+        let found = queue.iter().find(|i| i.id == id).and_then(|i| i.target.clone());
+        queue.retain(|i| i.id != id);
+        found
+    };
+
+    layout_and_sync_toast_window(&app, &state, false);
+    show_main_window(&app);
+
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit("toast-activated", clicked_target.unwrap_or(Value::Null));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_windows_toast_aumid(app_data_dir: &PathBuf) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let _ = fs::create_dir_all(app_data_dir);
+    let icon_path = app_data_dir.join("toast_icon.png");
+    let _ = fs::write(&icon_path, TOAST_ICON_PNG);
+
+    let key = r"HKCU\Software\Classes\AppUserModelId\com.b24alt.client";
+    let icon_str = icon_path.to_string_lossy().to_string();
+
+    let entries: [(&str, &str, &str); 4] = [
+        ("DisplayName", "REG_SZ", "B24 Alt"),
+        ("IconUri", "REG_SZ", &icon_str),
+        ("IconBackgroundColor", "REG_SZ", "FF2563EB"),
+        ("ShowInSettings", "REG_DWORD", "1"),
+    ];
+
+    for (val_name, reg_type, data) in entries {
+        let _ = std::process::Command::new("reg.exe")
+            .args(["add", key, "/v", val_name, "/t", reg_type, "/d", data, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+}
+
+/// 3x5 crisp bitmap glyphs for digits 0-9 and '+'
+fn glyph_3x5(ch: char) -> [u8; 5] {
+    match ch {
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
+        _ => [0; 5],
+    }
+}
+
+fn blend_pixel(rgba: &mut [u8], size: usize, x: i32, y: i32, color: [u8; 4], coverage: f32) {
+    if x < 0 || y < 0 || x >= size as i32 || y >= size as i32 || coverage <= 0.0 {
+        return;
+    }
+    let idx = (y as usize * size + x as usize) * 4;
+    let src_a = (color[3] as f32 / 255.0) * coverage.clamp(0.0, 1.0);
+    let dst_a = rgba[idx + 3] as f32 / 255.0;
+    let out_a = src_a + dst_a * (1.0 - src_a);
+    if out_a <= 0.0001 {
+        return;
+    }
+    for c in 0..3 {
+        let s = color[c] as f32 / 255.0;
+        let d = rgba[idx + c] as f32 / 255.0;
+        let out = (s * src_a + d * dst_a * (1.0 - src_a)) / out_a;
+        rgba[idx + c] = (out * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    rgba[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+fn draw_rounded_badge(
+    rgba: &mut [u8],
+    size: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    fill: [u8; 4],
+    border: [u8; 4],
+) {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5 - radius).max(0.0);
+    let hy = ((y1 - y0) * 0.5 - radius).max(0.0);
+
+    for y in 0..size {
+        for x in 0..size {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let dx = (px - cx).abs() - hx;
+            let dy = (py - cy).abs() - hy;
+            let dist = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt()
+                + dx.max(dy).min(0.0)
+                - radius;
+
+            // Outer subtle contrast border (1.1px) + bright red fill
+            let outer_cov = (0.75 - dist).clamp(0.0, 1.0);
+            let inner_cov = (-0.45 - dist).clamp(0.0, 1.0);
+            if outer_cov > 0.0 {
+                if inner_cov >= 0.999 {
+                    blend_pixel(rgba, size, x as i32, y as i32, fill, 1.0);
+                } else {
+                    blend_pixel(rgba, size, x as i32, y as i32, border, outer_cov);
+                    if inner_cov > 0.0 {
+                        blend_pixel(rgba, size, x as i32, y as i32, fill, inner_cov);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_badge_text(
+    rgba: &mut [u8],
+    size: usize,
+    text: &str,
+    box_x0: f32,
+    box_y0: f32,
+    box_x1: f32,
+    box_y1: f32,
+    scale: usize,
+    gap: usize,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let char_w = 3 * scale;
+    let char_h = 5 * scale;
+    let total_w = chars.len() * char_w + chars.len().saturating_sub(1) * gap;
+    let start_x = ((box_x0 + box_x1) * 0.5 - total_w as f32 * 0.5).round() as i32;
+    let start_y = ((box_y0 + box_y1) * 0.5 - char_h as f32 * 0.5).round() as i32;
+
+    for (ci, ch) in chars.iter().enumerate() {
+        let rows = glyph_3x5(*ch);
+        let gx = start_x + (ci * (char_w + gap)) as i32;
+        for (ry, row_bits) in rows.iter().enumerate() {
+            for rx in 0..3 {
+                if (row_bits >> (2 - rx)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            blend_pixel(
+                                rgba,
+                                size,
+                                gx + (rx * scale + sx) as i32,
+                                start_y + (ry * scale + sy) as i32,
+                                [255, 255, 255, 255],
+                                1.0,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_tray_icon_with_badge(unread: u64) -> Option<Image<'static>> {
+    let base = Image::from_bytes(TRAY_ICON_PNG).ok()?;
+    if unread == 0 {
+        return Some(base.to_owned());
+    }
+
+    let size = base.width() as usize;
+    if size != 32 || base.height() != 32 {
+        return Some(base.to_owned());
+    }
+    let mut rgba = base.rgba().to_vec();
+
+    let label = if unread > 99 {
+        "99+".to_string()
+    } else {
+        unread.to_string()
+    };
+
+    let fill = [239, 68, 68, 255]; // #EF4444
+    let border = [127, 29, 29, 235]; // crisp dark-red outline for contrast
+
+    match label.len() {
+        1 => {
+            draw_rounded_badge(&mut rgba, size, 12.0, 12.0, 31.5, 31.5, 9.75, fill, border);
+            draw_badge_text(&mut rgba, size, &label, 12.0, 12.0, 31.5, 31.5, 2, 2);
+        }
+        2 => {
+            draw_rounded_badge(&mut rgba, size, 6.0, 12.0, 31.5, 31.5, 9.5, fill, border);
+            draw_badge_text(&mut rgba, size, &label, 6.0, 12.0, 31.5, 31.5, 2, 2);
+        }
+        _ => {
+            draw_rounded_badge(&mut rgba, size, 2.0, 13.0, 31.5, 31.5, 9.0, fill, border);
+            draw_badge_text(&mut rgba, size, &label, 2.0, 13.0, 31.5, 31.5, 2, 1);
+        }
+    }
+
+    Some(Image::new_owned(rgba, 32, 32))
+}
+
+fn build_taskbar_overlay_badge(unread: u64) -> Option<Image<'static>> {
+    if unread == 0 {
+        return None;
+    }
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    let label = if unread > 99 {
+        "99+".to_string()
+    } else {
+        unread.to_string()
+    };
+    let fill = [239, 68, 68, 255];
+    let border = [255, 255, 255, 230];
+
+    draw_rounded_badge(&mut rgba, size, 1.5, 1.5, 30.5, 30.5, 14.5, fill, border);
+    match label.len() {
+        1 => draw_badge_text(&mut rgba, size, &label, 1.5, 1.5, 30.5, 30.5, 3, 2),
+        2 => draw_badge_text(&mut rgba, size, &label, 1.5, 1.5, 30.5, 30.5, 3, 2),
+        _ => draw_badge_text(&mut rgba, size, &label, 1.5, 1.5, 30.5, 30.5, 2, 1),
+    }
+
+    Some(Image::new_owned(rgba, 32, 32))
+}
+
 #[tauri::command]
 fn update_tray_tooltip(unread_total: u64, app: AppHandle) -> Result<(), String> {
     if let Some(tray) = app.tray_by_id("main-tray") {
@@ -952,7 +1452,22 @@ fn update_tray_tooltip(unread_total: u64, app: AppHandle) -> Result<(), String> 
         } else {
             "B24 Alt — все сообщения прочитаны".to_string()
         };
-        tray.set_tooltip(Some(tooltip)).map_err(|e| e.to_string())?;
+        let _ = tray.set_tooltip(Some(tooltip));
+
+        let badge_key = unread_total.min(100);
+        let prev = LAST_TRAY_BADGE.swap(badge_key, Ordering::Relaxed);
+        if prev != badge_key {
+            if let Some(icon) = build_tray_icon_with_badge(unread_total) {
+                let _ = tray.set_icon(Some(icon));
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
+                {
+                    let overlay = build_taskbar_overlay_badge(unread_total);
+                    let _ = window.set_overlay_icon(overlay);
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -995,6 +1510,14 @@ pub fn run() {
             let config_path = app_data_dir.join("config.json");
             let media_cache_dir = app_data_dir.join("media_cache");
 
+            #[cfg(target_os = "windows")]
+            {
+                let aumid_dir = app_data_dir.clone();
+                std::thread::spawn(move || {
+                    ensure_windows_toast_aumid(&aumid_dir);
+                });
+            }
+
             let loaded_config = fs::read_to_string(&config_path)
                 .ok()
                 .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok())
@@ -1006,7 +1529,11 @@ pub fn run() {
                 config_path,
                 media_cache_dir,
                 app_data_dir,
+                toast_queue: Mutex::new(Vec::new()),
             });
+
+            // Pre-warm hidden Telegram-style toast overlay window for instant zero-lag popups
+            let _ = ensure_toast_window(app.handle());
 
             // System tray menu
             let show_item = MenuItem::with_id(app, "show", "Открыть B24 Alt", true, None::<&str>)?;
@@ -1042,6 +1569,11 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() != "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
                 let minimize_to_tray = window
                     .app_handle()
                     .try_state::<AppState>()
@@ -1051,6 +1583,8 @@ pub fn run() {
                 if minimize_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
+                } else {
+                    window.app_handle().exit(0);
                 }
             }
         })
@@ -1070,7 +1604,13 @@ pub fn run() {
             check_github_update,
             apply_github_update,
             update_tray_tooltip,
-            focus_main_window
+            focus_main_window,
+            get_system_idle_info,
+            get_toast_queue,
+            push_toast_notification,
+            dismiss_toast,
+            dismiss_all_toasts,
+            activate_toast
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
