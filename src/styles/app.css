@@ -695,11 +695,86 @@ button {
   color: var(--danger);
 }
 
+.messages-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .messages-scroll {
   position: relative;
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 16px 20px;
+}
+
+.scroll-to-bottom-btn {
+  position: absolute;
+  right: 20px;
+  bottom: 16px;
+  z-index: 25;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-sidebar);
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.36);
+  animation: scrollBtnIn 0.14s ease-out;
+  transition: transform 0.12s ease, border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+[data-theme='light'] .scroll-to-bottom-btn {
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.16);
+}
+
+[data-glass='on'] .scroll-to-bottom-btn {
+  background: rgba(var(--glass-rgb-bar), var(--glass-alpha, 0.72));
+  backdrop-filter: blur(var(--glass-blur, 12px));
+  -webkit-backdrop-filter: blur(var(--glass-blur, 12px));
+  border-color: var(--glass-border);
+}
+
+.scroll-to-bottom-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  transform: translateY(-2px);
+}
+
+.scroll-down-badge {
+  position: absolute;
+  top: -7px;
+  right: -4px;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+@keyframes scrollBtnIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .messages-inner {
@@ -739,10 +814,11 @@ button {
 }
 
 .msg-row {
+  position: relative;
   display: flex;
   align-items: flex-end;
   gap: 10px;
-  max-width: 82%;
+  max-width: 100%;
 }
 
 .msg-row.own {
@@ -752,7 +828,7 @@ button {
 
 .msg-row.system {
   align-self: flex-start;
-  max-width: 82%;
+  max-width: 78%;
 }
 
 .msg-col {
@@ -760,7 +836,11 @@ button {
   flex-direction: column;
   align-items: flex-start;
   min-width: 0;
-  max-width: 100%;
+  max-width: 78%;
+}
+
+.thread-drawer .msg-col {
+  max-width: calc(100% - 46px);
 }
 
 .msg-row.own .msg-col {
@@ -909,15 +989,30 @@ button {
 
 .msg-actions {
   opacity: 0;
+  pointer-events: none;
   display: flex;
   gap: 3px;
   align-self: center;
+  flex-shrink: 0;
   transition: opacity 0.12s ease;
 }
 
 .msg-row:hover .msg-actions,
 .msg-actions.visible {
   opacity: 1;
+  pointer-events: auto;
+}
+
+.thread-drawer .msg-actions {
+  position: absolute;
+  top: -12px;
+  right: 4px;
+  z-index: 12;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
 }
 
 .msg-mini-btn {

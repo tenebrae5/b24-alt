@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
   Camera,
   Check,
   CheckCheck,
@@ -324,6 +325,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [lightboxVideo, setLightboxVideo] = useState<{ file: ChatFile; videoUrl: string } | null>(null);
   const [playingVideoMsgIds, setPlayingVideoMsgIds] = useState<Record<number, boolean>>({});
   const [highlightedMsgId, setHighlightedMsgId] = useState<number | null>(null);
+  const [showScrollDown, setShowScrollDown] = useState(false);
+  const [unseenBelowCount, setUnseenBelowCount] = useState(0);
   const [peerUser, setPeerUser] = useState<ChatUser | null>(null);
   const [chatDialogInfo, setChatDialogInfo] = useState<ChatDialogInfo | null>(null);
   const [editChatModal, setEditChatModal] = useState<{
@@ -390,6 +393,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
       stickToBottomRef.current = false;
     } else if (!heightGrew) {
       stickToBottomRef.current = distance < 100;
+    }
+
+    if (distance > 280) {
+      setShowScrollDown(true);
+    } else if (distance < 120) {
+      setShowScrollDown(false);
+      setUnseenBelowCount(0);
     }
 
     lastScrollTopRef.current = el.scrollTop;
@@ -628,6 +638,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setViewersModal(null);
     setMembersModal(null);
     setEditChatModal(null);
+    setShowScrollDown(false);
+    setUnseenBelowCount(0);
     stickToBottomRef.current = true;
     lastReadIdRef.current = 0;
 
@@ -860,9 +872,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
   useEffect(() => {
     const newest = messages[messages.length - 1];
     if (newest && newest.id !== lastMessageIdRef.current) {
+      const prevNewestId = lastMessageIdRef.current;
       lastMessageIdRef.current = newest.id;
       if (stickToBottomRef.current) {
         requestAnimationFrame(() => scrollToBottom(false));
+      } else if (prevNewestId > 0 && newest.id > prevNewestId) {
+        setUnseenBelowCount((c) => c + 1);
       }
     }
   }, [messages, scrollToBottom]);
@@ -1580,6 +1595,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
       )}
 
+      <div className="messages-stage">
       <div className="messages-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className="messages-inner" ref={innerRef}>
         {hasMoreOlder && messages.length >= 20 && (
@@ -2068,6 +2084,28 @@ export const ChatView: React.FC<ChatViewProps> = ({
           })
         )}
         </div>
+      </div>
+
+      {showScrollDown && (
+        <button
+          type="button"
+          className="scroll-to-bottom-btn"
+          title="Прокрутить в конец чата"
+          onClick={() => {
+            stickToBottomRef.current = true;
+            setShowScrollDown(false);
+            setUnseenBelowCount(0);
+            scrollToBottom(true);
+          }}
+        >
+          {unseenBelowCount > 0 && (
+            <span className="scroll-down-badge">
+              {unseenBelowCount > 99 ? '99+' : unseenBelowCount}
+            </span>
+          )}
+          <ArrowDown size={19} />
+        </button>
+      )}
       </div>
 
       <ChatComposer
