@@ -191,6 +191,49 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(
     }, []);
 
     const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      // 1. Smart URL wrap: if user selected text and pastes a URL, wrap selection into a Bitrix24 link
+      const el = e.currentTarget;
+      const start = el.selectionStart ?? 0;
+      const end = el.selectionEnd ?? 0;
+      const plainText = (e.clipboardData?.getData('text/plain') || '').trim();
+
+      if (end > start && /^https?:\/\/[^\s<>"]+$/i.test(plainText)) {
+        const selected = el.value.slice(start, end);
+        const core = selected.trim();
+        const isAlreadyUrl = /^https?:\/\/\S+$/i.test(core);
+        const alreadyWrapped = /\[\/?URL(?:=|\])/i.test(core);
+
+        if (core.length > 0 && !isAlreadyUrl && !alreadyWrapped) {
+          e.preventDefault();
+          const leadingWs = selected.match(/^\s*/)?.[0] || '';
+          const trailingWs = selected.match(/\s*$/)?.[0] || '';
+          const wrapped = `${leadingWs}[URL=${plainText}]${core}[/URL]${trailingWs}`;
+          const nextCursor = start + wrapped.length;
+
+          // Try execCommand first so native Ctrl+Z undo keeps working
+          let inserted = false;
+          try {
+            inserted = document.execCommand('insertText', false, wrapped);
+          } catch {
+            inserted = false;
+          }
+
+          if (!inserted) {
+            const nextDraft = el.value.slice(0, start) + wrapped + el.value.slice(end);
+            setDraft(nextDraft);
+            requestAnimationFrame(() => {
+              const ta = textareaRef.current;
+              if (ta) {
+                ta.focus();
+                ta.setSelectionRange(nextCursor, nextCursor);
+              }
+            });
+          }
+          return;
+        }
+      }
+
+      // 2. Image / file paste from clipboard (only when composing a new message)
       if (editTarget) return;
       const items = Array.from(e.clipboardData?.items || []);
       const pastedFiles: File[] = [];
